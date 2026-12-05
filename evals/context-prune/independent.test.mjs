@@ -1,5 +1,8 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   conversation, OPERATION_PREFIX, replacement, replaceObservations, validateSummary,
 } from "../../extensions/context-prune/context.mjs";
@@ -51,6 +54,8 @@ const complete = (id = "call-a", text = "RAW-SYNTHETIC-OUTPUT") =>
 const baseline = () => [user("Keep the offline requirement."), start(), complete(), assistant("Verified diagnostic.")];
 const summary = ["Goal", "Constraints", "State", "Decisions", "Next", "References"]
   .map((heading) => `## ${heading}\nSynthetic ${heading.toLowerCase()} evidence.`).join("\n\n");
+const workspace = await mkdtemp(join(tmpdir(), "context-independent-tests-"));
+after(() => rm(workspace, { recursive: true, force: true }));
 const findings = (messages) => messages.filter((message) => message.role === "tool")
   .map(({ callId }) => ({ callId, finding: `Verified finding for ${callId}.` }));
 const drop = (events) => replacement("tools", replaceObservations(conversation(events).messages, findings(conversation(events).messages)), "synthetic-session");
@@ -94,7 +99,7 @@ function harness(events = baseline()) {
       metadata: { isProcessing: async () => ({ processing: state.processing }) },
       log: async ({ ephemeral }) => { if (!ephemeral) state.trace.push("log"); },
       workspaces: {
-        getWorkspace: async () => ({ workspace: { cwd: "/synthetic" } }),
+        getWorkspace: async () => ({ path: workspace, workspace: { cwd: "/synthetic" } }),
         addSummary: async ({ content }) => {
           state.trace.push("save");
           const number = state.checkpoints.size + 1;
@@ -124,11 +129,13 @@ function harness(events = baseline()) {
     state.requests.push(request);
     await state.hooks.generate?.();
     if (state.output) return state.output;
-    return request.responseSchema.required[0] === "summary" ? { summary } : { observations: findings(conversation(events).messages) };
+    return request.responseSchema.required[0] === "summary"
+      ? { summary, documents: [{ title: "Progress", content: "Synthetic evidence and next steps." }] }
+      : { observations: findings(conversation(events).messages) };
   } });
   const command = (name, sessionId = session.sessionId) => extension.commands.find((entry) => entry.name === name).handler({ sessionId });
   const prepare = (mode = "tools", sessionId = session.sessionId) =>
-    command(mode === "tools" ? "context-drop-tools" : "context-compact", sessionId);
+    command(mode === "tools" ? "context-drop-tools" : "handoff-compact", sessionId);
   return { state, prepare, command, extension };
 }
 

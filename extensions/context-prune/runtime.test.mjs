@@ -1,16 +1,20 @@
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { conversation } from "./context.mjs";
 import { createContextPrune } from "./runtime.mjs";
+import { automationAction, readAutomation, readResume } from "./automation.mjs";
 
 const summary = ["Goal", "Constraints", "State", "Decisions", "Next", "References"]
   .map((heading) => `## ${heading}\nRetained ${heading.toLowerCase()}.`).join("\n\n");
+const documents = [{ title: "Progress and verification", content: "The test failed; the next action remains pending." }];
+const defaultWorkspace = await mkdtemp(join(tmpdir(), "context-runtime-tests-"));
+after(() => rm(defaultWorkspace, { recursive: true, force: true }));
 let sequence = 0;
 const event = (type, data = {}, extra = {}) => ({ id: `runtime-${++sequence}`, type, data, ...extra });
-function harness(workspace, options = {}) {
+function harness(workspace = defaultWorkspace, options = {}) {
   const state = {
     events: [
       event("user.message", { content: "Private user narrative; preserve case; no deployment." }),
@@ -19,11 +23,23 @@ function harness(workspace, options = {}) {
     ],
     queue: { items: [], steeringMessages: [] }, pending: { items: [] }, tasks: { tasks: [] },
     permissions: { items: [] }, processing: false, calls: [], requests: [], checkpoints: new Map(), hooks: {},
+    selected: { modelId: "gpt-fixture", contextTier: "long_context" },
+    catalog: { list: ["gemini-fixture", "grok-fixture"].map((id) => ({
+      id, provider: { id: "copilot", kind: "copilot" }, capabilities: { type: "chat" },
+    })) },
   };
   const session = {
     sessionId: "same-session",
     getEvents: async () => structuredClone(state.events),
     send: async () => { throw new Error("Commands must never prompt the main agent"); },
+    sendAndWait: async (request) => {
+      state.calls.push("feedback");
+      (state.feedback ??= []).push(request);
+      state.events.push(event("user.message", { content: request.prompt, source: request.source }));
+      await state.hooks.feedback?.(request);
+      state.events.push(event("assistant.message", { content: "Follow-up completed; recorded evidence should be rechecked." }));
+    },
+    abort: async () => { state.calls.push("abort"); },
     setTools: async () => { throw new Error("Extension connections cannot replace SDK external tools"); },
     rpc: {
       commands: { enqueue: async (request) => {
@@ -33,7 +49,16 @@ function harness(workspace, options = {}) {
         if (state.failRestart) throw new Error("restart connection failed");
         return { queued: state.restartAccepted !== false };
       } },
-      model: { getCurrent: async () => ({ modelId: "selected-model", contextTier: "long_context" }) },
+      model: {
+        getCurrent: async () => state.selected,
+        list: async () => state.catalog,
+        getSelectionPolicy: async () => ({
+          ready: true, models: state.catalog.list.map((model) => ({
+            modelId: model.id, providerId: "copilot", needsEnablement: false,
+            reasoningEfforts: ["medium"], defaultReasoningEffort: "medium", defaultContextTier: "default",
+          })),
+        }),
+      },
       queue: { pendingItems: async () => state.queue },
       tools: {
         listPendingRequests: async () => state.pending,
@@ -55,9 +80,15 @@ function harness(workspace, options = {}) {
         },
       },
       tasks: { list: async () => state.tasks }, permissions: { pendingRequests: async () => state.permissions },
-      metadata: { isProcessing: async () => ({ processing: state.processing }) },
+      metadata: {
+        isProcessing: async () => ({ processing: state.processing }),
+        getContextAttribution: async () => ({ contextAttribution: state.attribution }),
+      },
       workspaces: {
-        getWorkspace: async () => ({ path: workspace, workspace: { cwd: "/fixture" } }),
+        getWorkspace: async () => {
+          await state.hooks.workspace?.();
+          return { path: workspace, workspace: { cwd: "/fixture" } };
+        },
         addSummary: async ({ content }) => {
           state.calls.push("checkpoint");
           if (state.failSave) throw new Error("save failed");
@@ -95,24 +126,106 @@ function harness(workspace, options = {}) {
     state.requests.push(request);
     await state.hooks.generate?.(request);
     if (state.failGeneration) throw new Error("generation failed");
+    if (request.responseSchema.required[0] === "notes") {
+      return { notes: "Recorded synthetic task and its outcomes.", eventIds: JSON.parse(request.prompt.split("\n\n").at(-1)).map((item) => item.eventId) };
+    }
+    if (request.responseSchema.required[0] === "decision") {
+      return state.reviews.shift();
+    }
     if (Object.hasOwn(state, "output")) return state.output;
-    return request.responseSchema.required[0] === "summary" ? { summary } : {
+    return request.responseSchema.required[0] === "summary" ? { summary, documents } : {
       observations: [{ callId: "test-call", finding: "node --test failed at test.js:7; not verified fixed." }],
     };
   };
   const extension = createContextPrune(() => session, { generate, ...options });
   const invoke = (mode = "tools", args = "", sessionId = session.sessionId) =>
-    extension.commands.find((command) => command.name === (mode === "tools" ? "context-drop-tools" : "context-compact"))
+    extension.commands.find((command) => command.name === (mode === "tools" ? "context-drop-tools" : "handoff-compact"))
       .handler({ sessionId, args });
   const cancel = () => extension.commands.find((command) => command.name === "context-cancel").handler({ sessionId: session.sessionId });
   return { state, session, extension, invoke, cancel };
 }
 
+function nativeHarness() {
+  const h = harness(undefined, { restartAfterReduction: true });
+  h.state.nativeContent = "Existing user recovery notes.";
+  h.state.nativeRevision = 7;
+  h.session.rpc.tools.getBuiltinDescriptors = async () => ({ tools: [{ name: "new_context" }, { name: "session_artifacts" }] });
+  h.session.rpc.workspaces.listCheckpoints = async () => ({
+    checkpoints: [...h.state.checkpoints.keys()].map((number) => ({ number, filename: `${number}.md` })),
+  });
+  const execute = h.session.rpc.tools.execute;
+  h.session.rpc.tools.execute = async (request) => {
+    if (request.name !== "session_artifacts") return execute(request);
+    const args = request.arguments;
+    h.state.calls.push(`native-${args.operation}`);
+    (h.state.nativeRequests ??= []).push(request);
+    const pre = `pre-${request.toolCallId}`, post = `post-${request.toolCallId}`;
+    h.state.events.push(event("hook.start", { hookInvocationId: pre, hookType: "preToolUse", input: {
+      sessionId: h.session.sessionId, toolCalls: [{ id: request.toolCallId, name: request.name, args }],
+    } }), event("hook.end", { hookInvocationId: pre, hookType: "preToolUse", success: true }));
+    let result;
+    if (h.state.nativeFailure === args.operation) {
+      result = { resultType: "failure", error: "native checkpoint unavailable", textResultForLlm: "" };
+    } else {
+      if (args.operation === "append") {
+        assert.equal(args.expected_revision, h.state.nativeRevision);
+        h.state.nativeContent += args.content;
+        h.state.nativeRevision++;
+      }
+      result = { resultType: "success", textResultForLlm: JSON.stringify({
+        revision: h.state.nativeRevision,
+        ...(args.operation === "read" ? { content: h.state.corruptNative ? "corrupted" : h.state.nativeContent } : {}),
+      }) };
+    }
+    const hookType = result.resultType === "success" ? "postToolUse" : "postToolUseFailure";
+    h.state.events.push(event("hook.start", { hookInvocationId: post, hookType, input: {
+      sessionId: h.session.sessionId, toolCallId: request.toolCallId, toolName: request.name, toolArgs: args,
+    } }), event("hook.end", { hookInvocationId: post, hookType, success: true }));
+    await h.state.hooks.native?.(request);
+    return result;
+  };
+  return h;
+}
+
+test("native rollover checkpoints append verified recovery without replacing existing notes", async () => {
+  const h = nativeHarness();
+  await h.invoke("compact");
+  assert(h.state.nativeContent.startsWith("Existing user recovery notes."));
+  assert.match(h.state.nativeContent, /context-prune verified replacement/);
+  assert.match(h.state.nativeContent, /checkpoints\/0.md/);
+  assert.match(h.state.nativeContent, /Task-record index:/);
+  assert.deepEqual(h.state.nativeRequests.map((request) => request.arguments.operation), ["stat", "append", "read"]);
+  assert(h.state.calls.indexOf("native-read") < h.state.calls.indexOf("clear"));
+  assert.equal(h.state.nativeRevision, 8);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("native checkpoint failures and unrelated activity fail before clearing or restarting", async () => {
+  for (const failure of ["stat", "append", "read", "corrupt", "intervening", "unrelated-hook"]) {
+    const h = nativeHarness();
+    if (failure === "corrupt") h.state.corruptNative = true;
+    else if (failure === "intervening") {
+      h.state.hooks.native = () => h.state.events.push(event("user.message", { source: "system", content: "New activity" }));
+    } else if (failure === "unrelated-hook") {
+      h.state.hooks.native = () => h.state.events.push(event("hook.start", {
+        hookInvocationId: "foreign", hookType: "postToolUse", input: {
+          sessionId: h.session.sessionId, toolCallId: "foreign", toolName: "session_artifacts",
+          toolArgs: { operation: "stat", path: "checkpoint.md" },
+        },
+      }));
+    } else h.state.nativeFailure = failure;
+    await assert.rejects(h.invoke("compact"), /Context was not cleared/);
+    assert(!h.state.calls.includes("clear"), failure);
+    assert(!h.state.calls.includes("restart"), failure);
+  }
+});
+
 test("only an inert SDK-required adapter exists; no model-controlled apply or history tool", async () => {
   const h = harness();
   assert.deepEqual(h.extension.tools.map(({ name }) => name), ["context_commit"]);
   await assert.rejects(h.extension.tools[0].handler({}, { sessionId: "same-session", toolCallId: "model-chosen" }), /Only the command/);
-  assert.equal(h.extension.commands.length, 3);
+  assert.deepEqual(h.extension.commands.map(({ name }) => name),
+    ["context-drop-tools", "handoff-compact", "session-supervise", "context-cancel"]);
 });
 
 for (const mode of ["tools", "compact"]) {
@@ -125,9 +238,9 @@ for (const mode of ["tools", "compact"]) {
     assert.equal(h.state.checkpoints.get(0), h.state.events.findLast((entry) => entry.type === "session.context_cleared").data.initialMessage);
     await assert.rejects(h.extension.tools[0].handler({}, h.state.invocation), /Only the command/);
     assert.match(h.state.lastLog, /copilot --resume same-session/);
-    assert.equal(h.state.requests[0].model, "selected-model");
+    assert.equal(h.state.requests[0].model, "gpt-fixture");
     assert.equal(h.state.requests[0].contextTier, "long_context");
-    assert.equal(h.state.progress.length, 4);
+    assert.equal(h.state.progress.length, mode === "compact" ? 5 : 4);
     assert.match(h.state.progress[0], /Starting/);
     assert.match(h.state.progress.at(-1), /applying context replacement/);
     await assert.rejects(h.invoke(), /Reload this session first/);
@@ -248,10 +361,506 @@ test("missing attachment bytes are disclosed, not silently dropped or fabricated
 });
 
 test("attachment persistence failure prevents generation, checkpointing and clearing", async () => {
-  const h = harness();
+  const h = harness(null);
   h.state.events[0].data.attachments = [{ type: "blob", data: "cGRm" }];
   await assert.rejects(h.invoke(), /local session workspace/);
   assert(!h.state.calls.includes("generate") && !h.state.calls.includes("checkpoint") && !h.state.calls.includes("clear"));
+});
+
+test("compact saves indexed task records and carries prior indexes through drop and later compact", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-records-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root);
+  const original = structuredClone(first.state.events);
+  await first.invoke("compact");
+  assert.deepEqual(first.state.events.slice(0, original.length), original);
+  const firstIndex = conversation(first.state.events).taskRecordIndex;
+  const firstSnapshot = join(dirname(dirname(firstIndex)), await readlink(dirname(firstIndex)), "index.md");
+  const index = await readFile(firstIndex, "utf8");
+  assert.match(index, /Progress and verification/);
+  const directory = firstIndex.slice(0, -"index.md".length);
+  assert.equal(await readFile(`${directory}handoff.md`, "utf8"), `${summary}\n`);
+  assert.match(await readFile(`${directory}topic-01.md`, "utf8"), /test failed/);
+  assert.equal((await stat(directory)).mode & 0o777, 0o700);
+  assert.equal((await stat(`${directory}topic-01.md`)).mode & 0o777, 0o600);
+  assert.match(first.state.checkpoints.get(0), /Task-record index:/);
+
+  const drop = harness(root);
+  drop.state.events = structuredClone(first.state.events);
+  drop.state.events.push(...harness(root).state.events.slice(1));
+  await drop.invoke("tools");
+  assert.equal(conversation(drop.state.events).taskRecordIndex, firstIndex);
+
+  const second = harness(root);
+  second.state.events = structuredClone(drop.state.events);
+  await writeFile(`${directory}handoff.md`, "User-updated prior handoff detail.\n");
+  second.state.output = { summary: summary.replace("Retained state.", "Updated task state."), documents };
+  await second.invoke("compact");
+  const secondIndex = conversation(second.state.events).taskRecordIndex;
+  assert.equal(secondIndex, firstIndex);
+  assert.notEqual(await realpath(secondIndex), await realpath(firstSnapshot));
+  assert((await readFile(secondIndex, "utf8")).includes(firstSnapshot));
+  assert.equal(await readFile(firstSnapshot, "utf8"), index);
+  assert.match(await readFile(`${directory}handoff.md`, "utf8"), /Updated task state/);
+  const secondInput = JSON.parse(second.state.requests[0].prompt.split("\n\n").at(-1));
+  assert.equal(secondInput.previousTaskRecordIndex, firstIndex);
+  assert(secondInput.previousTaskRecords.some((file) => file.name === "handoff.md" &&
+    file.content.includes("User-updated prior handoff detail.")));
+});
+
+test("compact rejects prior records modified while generating", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-records-changing-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root);
+  await first.invoke("compact");
+  const next = harness(root);
+  next.state.events = structuredClone(first.state.events);
+  const index = conversation(next.state.events).taskRecordIndex;
+  next.state.hooks.generate = () => writeFile(join(dirname(index), "handoff.md"), "Concurrent update\n");
+  await assert.rejects(next.invoke("compact"), /Task records changed during generation/);
+  assert(!next.state.calls.includes("checkpoint") && !next.state.calls.includes("clear"));
+});
+
+test("usage-triggered records require explicit session opt-in and 30 percentage points of growth", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-records-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const disabled = harness(root);
+  disabled.extension.onEvent(event("session.usage_info", { currentTokens: 400, tokenLimit: 1000 }));
+  await disabled.extension.onEvent(event("session.idle"));
+  assert(!disabled.state.calls.includes("generate"));
+
+  const first = harness(root);
+  await first.invoke("compact");
+  assert.equal((await readAutomation({ path: root }, "same-session")).enabled, true);
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = structuredClone(first.state.events);
+  const index = conversation(next.state.events).taskRecordIndex;
+  const oldSnapshot = await realpath(index);
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 299, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  assert(!next.state.calls.includes("generate"));
+  next.state.output = { summary: "Completed work without the required sections.", documents };
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 300, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  assert(next.state.calls.includes("generate"));
+  assert.match(next.state.requests[0].prompt,
+    /summary must contain exactly one nonempty section for each heading: ## Goal, ## Constraints, ## State, ## Decisions, ## Next, ## References/);
+  assert.match(next.state.lastLog, /Summary must contain one nonempty ## Goal section/);
+  assert.equal(await realpath(index), oldSnapshot);
+  assert.equal((await readAutomation({ path: root }, "same-session")).baseline, 0);
+  delete next.state.output;
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 300, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  assert(!next.state.calls.includes("clear") && !next.state.calls.includes("restart"));
+  assert.notEqual(await realpath(index), oldSnapshot);
+  assert.equal((await readAutomation({ path: root }, "same-session")).baseline, 300);
+  next.state.calls.length = 0;
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 599, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  assert(!next.state.calls.includes("generate"));
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 600, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  assert(next.state.calls.includes("generate"));
+  assert.equal((await readAutomation({ path: root }, "same-session")).baseline, 600);
+});
+
+test("automatic compaction starts at 80% after opt-in and requests same-session restart", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-compact-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root);
+  await first.invoke("compact");
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = structuredClone(first.state.events);
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 800, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  assert(!next.state.calls.includes("generate"), "Stale high usage cannot immediately compact again");
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 100, tokenLimit: 1000 }));
+  await next.extension.onEvent(event("session.idle"));
+  next.extension.onEvent(event("session.usage_info", { currentTokens: 800, tokenLimit: 1000 }));
+  assert(!next.state.calls.includes("generate"), "Usage delivery alone cannot change context");
+  await next.extension.onEvent(event("session.idle"));
+  assert(next.state.calls.includes("clear") && next.state.calls.includes("restart"));
+  assert.deepEqual(next.state.restartRequest, { command: "/restart" });
+});
+
+test("invalid or missing usage cannot trigger a handoff", () => {
+  const state = { enabled: true, armed: true, baseline: 0, limit: 0 };
+  for (const usage of [undefined, {}, { currentTokens: NaN, tokenLimit: 1 }, { currentTokens: 0, tokenLimit: 0 }]) {
+    assert.equal(automationAction(state, usage), undefined);
+  }
+});
+
+test("after a same-session resume, continuation is sent once with system provenance", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-resume-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root, { restartAfterReduction: true });
+  await first.invoke("compact");
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = structuredClone(first.state.events);
+  await next.extension.onReady();
+  assert(!next.state.calls.includes("feedback"));
+  next.state.events.push(event("session.resume"));
+  await next.extension.onReady();
+  assert.equal(next.state.feedback.length, 1);
+  assert.equal(next.state.feedback[0].source, "system");
+  assert.match(next.state.feedback[0].prompt, /latest stop, pause/);
+  await next.extension.onReady();
+  assert.equal(next.state.feedback.length, 1);
+  assert(!next.state.calls.includes("clear"));
+});
+
+test("resolving startup extension permissions retries pending continuation without another turn", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-resume-permission-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root, { restartAfterReduction: true });
+  await first.invoke("compact");
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = structuredClone(first.state.events);
+  next.state.events.push(event("session.resume"));
+  next.state.permissions.items.push({ requestId: "other-extension" });
+  await next.extension.onReady();
+  assert(!next.state.calls.includes("feedback"));
+  assert.equal((await readResume({ path: root }, next.session.sessionId)).pending, true);
+  next.state.permissions.items = [];
+  const completion = event("permission.completed", { requestId: "other-extension" });
+  next.state.events.push(completion);
+  await next.extension.onEvent(completion);
+  assert.equal(next.state.feedback.length, 1);
+  assert.equal(next.state.feedback[0].source, "system");
+  await next.extension.onEvent(completion);
+  assert.equal(next.state.feedback.length, 1);
+});
+
+test("a new human message after clearing suppresses automatic continuation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-resume-user-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root, { restartAfterReduction: true });
+  await first.invoke("compact");
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = structuredClone(first.state.events);
+  next.state.events.push(event("session.resume"), event("user.message", { content: "Stop; do not continue." }));
+  await next.extension.onReady();
+  assert(!next.state.calls.includes("feedback"));
+  assert(!next.state.calls.includes("clear"));
+});
+
+test("pending continuation rejects intervening system, assistant, tool and subagent activity", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-resume-stale-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root, { restartAfterReduction: true });
+  await first.invoke("compact");
+  const pending = await readResume({ path: root }, "same-session");
+  for (const activity of [
+    event("user.message", { content: "System-sourced task turn.", source: "system" }),
+    event("assistant.turn_start"), event("assistant.message", { content: "Already continued." }),
+    event("tool.execution_start", { toolCallId: "new-call", toolName: "diagnostic" }),
+    event("tool.execution_complete", { toolCallId: "new-call", success: true }),
+    event("external_tool.requested", { requestId: "new-request", toolName: "diagnostic" }),
+    event("external_tool.completed", { requestId: "new-request" }),
+    event("assistant.message", { content: "Child result." }, { agentId: "child" }),
+    event("system.notification", { content: "New constraints." }),
+    event("session.compaction_start"), event("abort"),
+  ]) {
+    await writeFile(join(root, "files", "context-prune-records", "resume.json"), JSON.stringify(pending));
+    const next = harness(root, { restartAfterReduction: true });
+    next.state.events = [...structuredClone(first.state.events), event("session.resume"), activity];
+    await next.extension.onReady();
+    assert(!next.state.calls.includes("feedback"), activity.type);
+    assert.equal((await readResume({ path: root }, "same-session")).pending, false);
+  }
+});
+
+test("continuation reserves the operation before reading persisted state", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-resume-race-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root, { restartAfterReduction: true });
+  await first.invoke("compact");
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = [...structuredClone(first.state.events), event("session.resume")];
+  let entered;
+  let release;
+  const ready = new Promise((resolve) => { entered = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  next.state.hooks.workspace = async () => { entered(); await gate; };
+  const resuming = next.extension.onReady();
+  await ready;
+  await assert.rejects(next.invoke("compact"), /already active/);
+  await next.extension.onReady();
+  release();
+  await resuming;
+  assert.equal(next.state.feedback.length, 1);
+  assert(!next.state.calls.includes("clear"));
+});
+
+test("failed automatic continuation is consumed before send and never repeated", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-auto-resume-once-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root, { restartAfterReduction: true });
+  await first.invoke("compact");
+  const next = harness(root, { restartAfterReduction: true });
+  next.state.events = [...structuredClone(first.state.events), event("session.resume")];
+  next.state.hooks.feedback = async () => { throw new Error("Ambiguous send failure"); };
+  await next.extension.onReady();
+  assert.equal((await readResume({ path: root }, "same-session")).pending, false);
+  await next.extension.onReady();
+  assert.equal(next.state.feedback.length, 1);
+  assert(next.state.calls.includes("abort"));
+});
+
+function verifierReview(h, decision = "continue") {
+  return {
+    decision, assessment: "The recorded test failure needs a scoped follow-up.",
+    requirements: [{
+      instruction: "Preserve case and do not deploy.", status: decision === "complete" ? "satisfied" : "pending",
+      userEventIds: [h.state.events[0].id], evidenceEventIds: [h.state.events[2].id],
+      explanation: "Recorded diagnostic failure; no deployment.",
+    }],
+    nextStep: decision === "continue" ? "Inspect the local failure and run permitted checks." : "",
+    authorizationEventIds: decision === "continue" ? [h.state.events[0].id] : [],
+    blocker: decision === "blocked" ? "The missing required authorization must be obtained." : "",
+  };
+}
+
+test("explicit no-argument verifier sends feedback, rechecks and never clears or restarts", async () => {
+  const h = harness();
+  h.state.events.push(event("session.info", {
+    infoType: "context-verification", message: "/context-verify was explicitly invoked",
+  }));
+  h.state.events.push(event("session.info", {
+    infoType: "context-verification", message: "/session-supervise was explicitly invoked",
+  }));
+  h.state.reviews = [verifierReview(h), verifierReview(h, "complete")];
+  h.state.hooks.feedback = async () => {
+    await h.extension.hooks.onAgentStop({}, { sessionId: h.session.sessionId });
+    await h.extension.onEvent({ type: "session.idle" });
+  };
+  await h.extension.commands.find((item) => item.name === "session-supervise").handler({ sessionId: h.session.sessionId });
+  assert.equal(h.state.feedback.length, 1);
+  assert.equal(h.state.feedback[0].source, "system");
+  assert.match(h.state.feedback[0].prompt, /not new user authorization/);
+  assert.match(h.state.feedback[0].prompt, /Inspect the local failure/);
+  assert.match(h.state.feedback[0].prompt, /\/context-verify was explicitly invoked/);
+  assert.match(h.state.feedback[0].prompt, /\/session-supervise was explicitly invoked/);
+  assert.match(h.state.lastLog, /session-supervise: complete/);
+  assert(h.state.requests.every((request) => request.model === "gemini-fixture" && request.providerId === "copilot"));
+  assert.equal(h.state.selected.modelId, "gpt-fixture");
+  assert.equal(h.state.requests.length, 4);
+  for (const call of ["clear", "restart", "checkpoint", "execute"]) assert(!h.state.calls.includes(call));
+});
+
+test("supervision runs after each natural turn only when enabled and survives extension reload", async () => {
+  const root = await mkdtemp(join(defaultWorkspace, "supervision-"));
+  const h = harness(root);
+  const stop = async (target) => {
+    await target.extension.hooks.onAgentStop({}, { sessionId: target.session.sessionId });
+    await target.extension.onEvent({ type: "session.idle" });
+  };
+  await stop(h);
+  assert.equal(h.state.requests.length, 0);
+  h.state.reviews = [verifierReview(h, "complete")];
+  await h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId, args: "on" });
+  h.state.reviews = [verifierReview(h, "complete")];
+  await stop(h);
+  assert.equal(h.state.requests.length, 4);
+  const resumed = harness(root);
+  resumed.state.events = structuredClone(h.state.events);
+  resumed.state.reviews = [verifierReview(resumed, "complete")];
+  await stop(resumed);
+  assert.equal(resumed.state.requests.length, 2);
+  await resumed.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: resumed.session.sessionId, args: "off" });
+  await stop(resumed);
+  assert.equal(resumed.state.requests.length, 2);
+  const another = harness(await mkdtemp(join(defaultWorkspace, "other-session-")));
+  await stop(another);
+  assert.equal(another.state.requests.length, 0);
+});
+
+test("supervision rejects invalid control arguments without changing the saved state", async () => {
+  const root = await mkdtemp(join(defaultWorkspace, "supervision-args-"));
+  const h = harness(root);
+  const invoke = (args) => h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId, args });
+  h.state.reviews = [verifierReview(h, "complete")];
+  await invoke("on");
+  await assert.rejects(invoke("off extra"), /only on or off/);
+  const statePath = join(root, "files", "context-prune-reviews", "supervision.json");
+  assert.equal(JSON.parse(await readFile(statePath, "utf8")).enabled, true);
+  await invoke("off");
+  assert.equal(JSON.parse(await readFile(statePath, "utf8")).enabled, false);
+});
+
+test("verifier falls back to Grok only on model availability failures", async () => {
+  const invoke = (h) => h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId });
+  const fallback = harness();
+  fallback.state.reviews = [verifierReview(fallback), verifierReview(fallback, "complete")];
+  fallback.state.hooks.generate = (request) => {
+    if (request.model === "gemini-fixture") throw Object.assign(new Error("Synthetic outage"), { code: "MODEL_UNAVAILABLE" });
+  };
+  await invoke(fallback);
+  assert.deepEqual(fallback.state.requests.map((request) => request.model),
+    ["gemini-fixture", "grok-fixture", "grok-fixture", "grok-fixture", "grok-fixture"]);
+  const invalid = harness();
+  invalid.state.failGeneration = true;
+  await assert.rejects(invoke(invalid), /generation failed/);
+  assert.equal(invalid.state.requests.length, 1);
+  assert.equal(invalid.state.feedback, undefined);
+  const unavailable = harness();
+  unavailable.state.catalog.list = [];
+  await assert.rejects(invoke(unavailable), /No enabled different-family/);
+  assert.equal(unavailable.state.requests.length, 0);
+});
+
+test("Auto reviewer selection uses resolved main family and rejects unresolved routing", async () => {
+  const invoke = (h) => h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId });
+  const h = harness();
+  h.state.selected = { modelId: "auto" };
+  h.state.attribution = { modelSource: "autoResolved", modelId: "gpt-fixture" };
+  h.state.reviews = [verifierReview(h, "blocked")];
+  await invoke(h);
+  assert(h.state.requests.every((request) => request.model === "gemini-fixture"));
+  const unresolved = harness();
+  unresolved.state.selected = { modelId: "auto" };
+  await assert.rejects(invoke(unresolved), /no resolved main model/);
+  assert.equal(unresolved.state.requests.length, 0);
+});
+
+test("verifier does not continue on a real blocker, stale transcript or arguments", async () => {
+  const blocked = harness();
+  blocked.state.reviews = [verifierReview(blocked, "blocked")];
+  const invoke = (h, args = "") => h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId, args });
+  await invoke(blocked);
+  assert.equal(blocked.state.feedback, undefined);
+  assert.match(blocked.state.lastLog, /Blocker:/);
+  await assert.rejects(invoke(harness(), "a task"), /only on or off/);
+  const stale = harness();
+  stale.state.reviews = [verifierReview(stale)];
+  stale.state.hooks.generate = () => stale.state.events.push(event("user.message", { content: "Stop." }));
+  await assert.rejects(invoke(stale), /history changed/);
+  assert.equal(stale.state.feedback, undefined);
+});
+
+test("verifier cancels before feedback and stops recurring unresolved requirements", async () => {
+  const canceled = harness();
+  canceled.state.reviews = [verifierReview(canceled)];
+  canceled.state.hooks.generate = () => canceled.cancel();
+  await assert.rejects(canceled.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: canceled.session.sessionId }), /canceled/);
+  assert.equal(canceled.state.feedback, undefined);
+  const repeated = harness();
+  repeated.state.reviews = [verifierReview(repeated), verifierReview(repeated)];
+  await repeated.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: repeated.session.sessionId });
+  assert.equal(repeated.state.feedback.length, 1);
+  assert.match(repeated.state.lastLog, /same unresolved requirements/);
+});
+
+test("verifier keeps going when the same requirement has new progress evidence", async () => {
+  const h = harness();
+  const first = verifierReview(h);
+  const next = structuredClone(first);
+  next.requirements[0].explanation = "The initial issue is fixed; a remaining relevant test needs checking.";
+  next.requirements[0].evidenceEventIds = [h.state.events[1].id];
+  h.state.reviews = [first, next, verifierReview(h, "complete")];
+  await h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId });
+  assert.equal(h.state.feedback.length, 2);
+  assert.match(h.state.lastLog, /session-supervise: complete/);
+});
+
+test("verifier has no arbitrary review-round cutoff while work progresses", async () => {
+  const h = harness();
+  h.state.reviews = Array.from({ length: 6 }, (_, index) => {
+    const review = verifierReview(h);
+    review.nextStep = `Check remaining task issue ${index + 1}.`;
+    return review;
+  });
+  h.state.reviews.push(verifierReview(h, "complete"));
+  await h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId });
+  assert.equal(h.state.feedback.length, 6);
+  assert.match(h.state.lastLog, /session-supervise: complete/);
+});
+
+test("canceling a verifier feedback turn aborts the parent without clearing", async () => {
+  const h = harness();
+  h.state.reviews = [verifierReview(h)];
+  h.state.hooks.feedback = () => h.cancel();
+  await assert.rejects(h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId }), /canceled/);
+  assert(h.state.calls.includes("abort"));
+  assert(!h.state.calls.includes("clear"));
+});
+
+test("disabling supervision during feedback aborts it and prevents later automatic review", async () => {
+  const root = await mkdtemp(join(defaultWorkspace, "disable-active-"));
+  const h = harness(root);
+  h.state.reviews = [verifierReview(h)];
+  h.state.hooks.feedback = () => h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId, args: "off" });
+  await assert.rejects(h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId }), /disabled/);
+  assert(h.state.calls.includes("abort"));
+  const generated = h.state.requests.length;
+  await h.extension.hooks.onAgentStop({}, { sessionId: h.session.sessionId });
+  await h.extension.onEvent({ type: "session.idle" });
+  assert.equal(h.state.requests.length, generated);
+});
+
+test("verifier failures stop before feedback and timeout aborts an in-flight turn", async () => {
+  const invoke = (h) => h.extension.commands.find((item) => item.name === "session-supervise")
+    .handler({ sessionId: h.session.sessionId });
+  const failedWorkspace = join(defaultWorkspace, "report-not-directory");
+  await mkdir(failedWorkspace);
+  await writeFile(join(failedWorkspace, "files"), "block persistence");
+  const failed = harness(failedWorkspace);
+  failed.state.reviews = [verifierReview(failed)];
+  await assert.rejects(invoke(failed), /ENOTDIR|EEXIST/);
+  assert.equal(failed.state.feedback, undefined);
+  const timeout = harness();
+  timeout.state.reviews = [verifierReview(timeout)];
+  timeout.state.hooks.feedback = () => { throw new Error("feedback timeout"); };
+  await assert.rejects(invoke(timeout), /feedback timeout/);
+  assert(timeout.state.calls.includes("abort"));
+  assert(!timeout.state.calls.includes("clear"));
+});
+
+test("task-record write failure prevents checkpointing and clearing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-records-failure-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "files"));
+  await writeFile(join(root, "files", "context-prune-records"), "not a directory");
+  const h = harness(root);
+  await assert.rejects(h.invoke("compact"), /Context was not cleared/);
+  assert(!h.state.calls.includes("checkpoint") && !h.state.calls.includes("clear"));
+});
+
+test("invalid task documents and unavailable session workspace prevent compaction before clear", async () => {
+  for (const documents of [[], [{ title: "../bad\nname", content: "x" }], [{ title: "x", content: "" }],
+    [{ title: "x", content: "x", path: "/tmp/overwrite" }]]) {
+    const h = harness();
+    h.state.output = { summary, documents };
+    await assert.rejects(h.invoke("compact"), /Context was not cleared.*task document/i);
+    assert(!h.state.calls.includes("checkpoint") && !h.state.calls.includes("clear"));
+  }
+  const h = harness(null);
+  await assert.rejects(h.invoke("compact"), /Context was not cleared.*local session workspace/);
+  assert(!h.state.calls.includes("checkpoint") && !h.state.calls.includes("clear"));
+});
+
+test("task-record index from another workspace cannot be incorporated or cleared", async () => {
+  const h = harness();
+  const initial = {
+    version: 1, mode: "compact", messages: [{ role: "user", content: summary }],
+    taskRecordIndex: "/other/files/context-prune-records/00000000-0000-4000-8000-000000000000/index.md",
+  };
+  h.state.events.push(event("session.context_cleared", { initialMessage: `<context-prune-v1>\n${JSON.stringify(initial)}\n</context-prune-v1>` }));
+  await assert.rejects(h.invoke("compact"), /outside this session workspace/);
+  assert(!h.state.calls.includes("checkpoint") && !h.state.calls.includes("clear"));
 });
 
 for (const mimeType of ["application/pdf", "text/plain"]) {

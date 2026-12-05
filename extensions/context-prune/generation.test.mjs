@@ -50,6 +50,8 @@ test("SDK worker has no tools, extensions, discovery, session store, skills or p
   assert.deepEqual(await f.state.config.onPermissionRequest({ kind: "shell" }), { kind: "reject" });
   assert.equal(f.state.config.infiniteSessions.enabled, false);
   assert.equal(f.state.config.systemMessage.mode, "replace");
+  assert.match(f.state.request.prompt, /including string versus array types/);
+  assert.deepEqual(f.state.request.responseSchema, { type: "object" });
   assert.deepEqual(f.state.calls, ["create", "send", "delete", "stop"]);
   await assert.rejects(access(dirname(f.state.options.baseDirectory)));
 });
@@ -106,6 +108,57 @@ test("model, provider, context tier and effort mismatch fail before generation, 
     assert(!f.state.calls.includes("send"));
     assert.deepEqual(f.state.calls, ["create", "abort", "delete", "stop"]);
   }
+});
+
+test("worker model is checked again after generation", async () => {
+  const f = fixture();
+  f.state.wait = async () => { f.state.selected = { modelId: "different-model" }; };
+  await assert.rejects(f.run(), /cannot reproduce the active model/);
+  assert(f.state.calls.includes("delete"));
+  assert(f.state.calls.includes("stop"));
+});
+
+test("a legacy unqualified worker selection is explicitly pinned to the requested provider", async () => {
+  const f = fixture();
+  f.state.selected = { modelId: "chosen-model", contextTier: "long_context", reasoningEffort: "high" };
+  f.worker.rpc.model.list = async () => { f.state.calls.push("catalog"); };
+  f.worker.rpc.model.switchTo = async (request) => {
+    f.state.calls.push("pin");
+    f.state.selected = request;
+  };
+  await f.run();
+  assert.equal(f.state.selected.providerId, "copilot");
+  assert.deepEqual(f.state.calls, ["create", "catalog", "pin", "send", "delete", "stop"]);
+});
+
+test("only typed model outages permit cross-family fallback after successful cleanup", async () => {
+  for (const [detail, allowed] of [
+    [{ errorType: "query", statusCode: 503 }, true],
+    [{ errorType: "rate_limit", errorCode: "user_model_rate_limited" }, true],
+    [{ errorType: "rate_limit", errorCode: "user_global_rate_limited" }, false],
+    [{ errorType: "rate_limit", errorCode: "user_global_rate_limited", statusCode: 503 }, false],
+    [{ errorType: "policy", statusCode: 503 }, false],
+    [{ errorType: "authentication", statusCode: 401 }, false],
+    [{ errorType: "query", statusCode: 400 }, false],
+  ]) {
+    const f = fixture();
+    f.state.wait = async () => {
+      f.state.config.onEvent({ type: "session.error", data: detail });
+      throw new Error("Synthetic provider failure");
+    };
+    await assert.rejects(f.run(), (error) => (error.code === "MODEL_UNAVAILABLE") === allowed);
+    assert(f.state.calls.includes("stop"));
+  }
+  const cleanup = fixture();
+  cleanup.state.wait = async () => { throw Object.assign(new Error("Outage"), { statusCode: 503 }); };
+  cleanup.state.stopErrors = [new Error("Cleanup failed")];
+  await assert.rejects(cleanup.run(), (error) => error.code !== "MODEL_UNAVAILABLE");
+  const invalid = fixture();
+  invalid.state.response = "Invalid JSON";
+  invalid.state.wait = async () => {
+    invalid.state.config.onEvent({ type: "session.error", data: { errorType: "query", statusCode: 503 } });
+  };
+  await assert.rejects(invalid.run(), (error) => error.code !== "MODEL_UNAVAILABLE");
 });
 
 test("CLI resolution honors an explicit path, the host executable, then executable PATH entries", async () => {

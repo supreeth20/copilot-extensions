@@ -1,12 +1,13 @@
 ---
 name: context-compaction
-description: This skill should be used only when the user invokes /context-compact to summarize working state using the context-prune extension. It does not apply to /context-drop-tools.
+description: Internal text-generation template for the context-prune extension. It does not run compaction or clear context.
 ---
 
 # Context compaction
 
-Generate text only for the explicit /context-compact command. Do not orchestrate
-the operation, call tools, edit journals, or invoke built-in compaction.
+Generate text only for a code-owned context-prune compaction or progress-record
+update. Do not orchestrate the operation, call tools, edit journals, or invoke
+built-in compaction.
 
 Write only the working state needed to continue:
 
