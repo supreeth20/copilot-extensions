@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { assertPrivatePath } from "./test-support/privacy.mjs";
 import { dirname, join } from "node:path";
 import { reviewerModels, reviewTranscript, saveReview, setSupervision, supervisionEnabled, transcriptParts } from "./verification.mjs";
 
@@ -130,14 +131,15 @@ test("saved verifier reports are private and redirected report directories fail 
   const workspace = await mkdtemp(join(tmpdir(), "context-review-"));
   try {
     const report = await saveReview({ path: workspace }, { review: verdict() }, ["request", "stop"]);
-    assert.equal((await stat(report)).mode & 0o777, 0o600);
-    assert.equal((await stat(dirname(report))).mode & 0o777, 0o700);
+    await assertPrivatePath(report);
+    await assertPrivatePath(dirname(report), true);
     const saved = JSON.parse(await readFile(report, "utf8"));
     assert.equal(saved.snapshotSha256.length, 64);
     assert.deepEqual(saved.review, verdict());
     const redirected = join(workspace, "redirected");
     await mkdir(join(redirected, "files"), { recursive: true });
-    await symlink(dirname(report), join(redirected, "files", "context-prune-reviews"));
+    await symlink(dirname(report), join(redirected, "files", "context-prune-reviews"),
+      process.platform === "win32" ? "junction" : "dir");
     await assert.rejects(saveReview({ path: redirected }, { review: verdict() }, []), /must not be a symbolic link/);
   } finally {
     await rm(workspace, { recursive: true, force: true });
@@ -152,7 +154,7 @@ test("supervision state is opt-in, private and bound to the exact session", asyn
     await setSupervision({ path: workspace }, "main", true);
     assert.equal(await supervisionEnabled({ path: workspace }, "main"), true);
     await assert.rejects(supervisionEnabled({ path: workspace }, "other"), /Invalid session-scoped/);
-    assert.equal((await stat(join(workspace, "files", "context-prune-reviews", "supervision.json"))).mode & 0o777, 0o600);
+    await assertPrivatePath(join(workspace, "files", "context-prune-reviews", "supervision.json"));
     await setSupervision({ path: workspace }, "main", false);
     assert.equal(await supervisionEnabled({ path: workspace }, "main"), false);
   } finally {

@@ -22,7 +22,10 @@ Both commands save and read-verify the exact replacement before applying.
 Compact also saves and verifies a private task-record index and topic documents
 in the session workspace. Each compaction updates the same
 `files/context-prune-records/current/handoff.md` and `current/index.md` paths,
-atomically pointing them at a new snapshot. Earlier snapshots remain linked; the continuing
+pointing them at a new snapshot. POSIX publication is atomic; Windows uses a
+rollback-protected junction swap with a brief possible missing-path interval
+and validated interrupted-publication recovery (see the extension's recovery
+notes). Earlier snapshots remain linked; the continuing
 agent can read relevant topics as needed. Records summarize active context and
 may be incomplete or stale; they do not replace the original journal.
 Original session history remains available through native history queries and,
@@ -157,7 +160,12 @@ node --test evals/context-prune/independent.test.mjs
 
 See [independent evaluation instructions](evals/context-prune/README.md) for
 live SDK checks and explicitly classified upstream limitations. The combined
-regression/independent suite has 196 passing tests. The stable-record replay passes
+initial Windows regression/independent baseline passed 203 tests with Node.js 24.19.0.
+CLI 1.0.122-1 SDK imports and legacy-option normalization were checked offline.
+The Windows attachment follow-up passes 72 live SDK checks on GPT-6 Luna;
+see the evaluation documentation for scope and an observed intermittent reread.
+Other live/native counts below are historical unless explicitly noted.
+The stable-record replay passes
 85 real SDK/model checks, including two compactions and cold resumes. A separate
 OpenAI-main verifier scenario passes 26 checks for cross-family review, corrective
 feedback, main-agent execution, re-review, cold resume and a later explicit stop.

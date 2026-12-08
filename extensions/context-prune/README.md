@@ -11,6 +11,7 @@ on that build.
 | `/handoff-compact [focus]` | Save indexed task records, compact now, and enable periodic records, automatic compaction and continuation for this session. |
 | `/session-supervise [on\|off]` | Enable verification now and after each main-agent turn, or disable it; default is `on`. |
 | `/context-cancel` | Cancel before context clearing starts. |
+| `handoff_context` tool | In an active main-agent turn, save and verify a bounded handoff, clear directly, then continue the same authorized task without restart or resume. |
 
 These replace the earlier `/context-compact`, `/context-verify`, and
 `/context-verify-off` command names. Existing supervision state and recorded
@@ -20,6 +21,17 @@ In a tested Orca structured chat, submitting `/handoff-compact` sent ordinary
 message text rather than dispatching this extension command; a generated handoff
 in that case is not a context clear. Use the Copilot CLI terminal surface when
 extension command dispatch is unavailable.
+
+For active continuation, ask Copilot to finish a specific already-authorized
+task and, only if it needs a context handoff, use `handoff_context` as its sole
+tool call before continuing. For example: “Finish the remaining test fix; if you
+need a context handoff, use `handoff_context` alone, then read the native
+`session_artifacts` checkpoint pointer and the exact verified checkpoint and
+task-record files before continuing.” This tool is main-session
+only, rejects sibling or unrelated pending work, and does not opt the session
+into periodic or automatic compaction. It is not a threshold-triggered scheduler
+or a way to interrupt an active unrelated operation. Slash commands remain the
+idle-only fallback.
 
 ## Ownership
 
@@ -35,22 +47,30 @@ Each reduction command performs this pipeline in SDK code:
    On hosts advertising native `new_context`, initialize the tool catalog and
    append a revision-checked recovery pointer to private `checkpoint.md`, then
    read-verify it. Existing native checkpoint notes are not replaced.
-5. Recheck the snapshot, apply the replacement, revoke authorization, and queue
-   native `/restart` to reload the same session. Compact mode persists its
-   session-scoped opt-in and one pending continuation before queuing restart.
+5. Recheck the snapshot and apply the replacement. Slash-command reductions
+   use the short-lived `context_commit` adapter, persist compact-mode automation
+   opt-in, and request native `/restart` for the same session. A model-owned
+   `handoff_context` instead clears directly inside its terminal handler and
+   returns to the host's automatic same-session model continuation; it neither invokes `context_commit` nor sets
+   reload/continuation state.
 
 For reductions, the main agent receives no preparation prompt and makes no orchestration calls.
 Drop mode supplies only tool evidence to its worker, not narrative to rewrite.
 Only compact mode loads the `context-compaction` skill. The skill governs text
 content, not checkpointing, recovery, or application.
 
-The production code has eight modules: `extension.mjs` wires the SDK,
+Commands wait for startup/idle resume-state inspection to finish, rather than
+rejecting a no-op inspection as busy. A verified pending continuation remains
+exclusive; concurrent context commands are still rejected while it runs.
+
+The production code has nine modules: `extension.mjs` wires the SDK,
 `runtime.mjs` owns the command pipeline, `generation.mjs` owns isolated workers,
 `attachments.mjs` prepares durable file references, `records.mjs` saves task
 records, `automation.mjs` persists automatic-handoff and continuation state,
 `verification.mjs` projects/reviews the full recorded transcript and saves
 reports, and `context.mjs` projects/replays recorded context. `test-support/history.mjs`
-is only an evaluation helper; production exposes and loads no custom history
+is only an evaluation helper; `privacy.mjs` enforces local storage permissions.
+Production exposes and loads no custom history
 search implementation. Legacy journal formats remain readable.
 
 The SDK requires `history.clearContext` to run inside a tool handler and forbids
@@ -66,6 +86,36 @@ clients' tools remain untouched. There is no `context_apply` or custom history
 tool. Copilot may request session permission for the adapter's skip-prompt
 capability when loading the extension.
 
+The separate terminal `handoff_context` is callable only for the exact pending
+main-session request whose assistant message contains that tool alone. It
+rejects subagent calls, sibling calls, queued input, unrelated pending tools,
+permissions, background work and cancellation/new input observed before the
+first event snapshot or final clear request. Only the exact successful
+`preToolUse` and `permissionRequest` hooks for this call are ignored, and only
+when their matching hook completion has no supplied output. Other hooks and
+hook output invalidate the operation. The tool prepares and read-verifies the
+same private task records, workspace checkpoint and, when available, native
+recovery pointer. It places the consumed operation identity in the generated
+evidence, rejects summary/record instructions to repeat the handoff, and
+blocks an immediate replay. A later handoff is allowed after substantive
+successful non-recovery tool work on the same authorized task (including SDK
+user messages with omitted source metadata); native rollover, system, and
+extension-seeded inputs do not count as new authorization. Successful
+substantive tool work may permit a later handoff only within the original
+authorized task; those inputs do not expand its scope.
+Then its own terminal handler performs `history.clearContext` directly; the
+host continues the task in the same session (the journal may represent this as
+a native `session-memory-rollover` message), without a user “Continue,” restart,
+or explicit session resume. The tool does not automatically alter the
+session-scoped automation opt-in.
+
+The in-context replacement is already applied when continuation begins. Native
+recovery is a separate artifact: first use built-in `session_artifacts` with
+`operation: "read"` and `path: "checkpoint.md"`; then use a permitted built-in
+file reader on the exact workspace checkpoint path in that pointer and the
+reported task-record index/topic paths. Do not retry the handoff to read
+recovery state.
+
 Workers use a temporary isolated home/workspace, empty tool allowlist, rejected
 permissions, and disabled extensions, discovery, hooks, shared session indexing,
 skills and automatic compaction. Reduction workers use the active model, context
@@ -75,6 +125,12 @@ is checked before and after generation; custom providers are not copied and a mi
 fails explicitly. Workers are deleted and their owned runtimes stopped before
 the replacement can be applied. Temporary workers are not replacement
 conversations or handoff sessions.
+
+Auto routing does not accept a fixed reasoning effort: workers omit that option
+for `auto`, while still checking the model, provider and context tier.
+The entrypoint imports the CLI-provided `@microsoft/copilot-sdk`; CLI 1.0.122-1
+retains compatibility aliases for this extension's flat session options and hooks,
+so its SDK normalizes them into the current nested option groups.
 
 The CLI executable is resolved from `COPILOT_CLI_PATH`, the Copilot host
 executable, or PATH. No additional SDK/runtime package installation is required.
@@ -94,11 +150,30 @@ task-specific documents. For coding these may describe the specification,
 implemented and remaining work, and verification; for research they may cover
 findings, sources and open questions. SDK code saves them under the session
 workspace's `files/context-prune-records/<operation-id>/` as `handoff.md`,
-`topic-NN.md`, and `index.md`. An atomic `current` directory-symlink switch updates
+`topic-NN.md`, and `index.md`. A `current` directory-link switch updates
 the stable `files/context-prune-records/current/handoff.md` and `current/index.md`
-paths together on each successful record update or compaction. It reads each file
+paths together on each successful record update or compaction. POSIX uses an
+atomic symlink rename. Windows uses a directory junction (no symlink privilege
+required), preserving the previous pointer while replacing it and rolling back
+if publication fails. Windows cannot atomically rename over a directory junction:
+readers may briefly receive a missing-path error during the switch. A process
+crash in that interval can leave `current` unavailable and a `.previous-*`
+junction pointing to the intact prior snapshot. Startup and later record reads
+or publications restore a sole valid backup when `current` is missing. If the
+new pointer already exists, recovery validates it before retiring stale backup
+junctions; immutable snapshots are never removed. Ambiguous backups, foreign
+targets, redirected files and invalid snapshots fail closed rather than guessing.
+External file readers can still observe the brief missing-path interval.
+It reads each file
 back before checkpointing or clearing. Directories are private and newly created
 files use private permissions.
+POSIX storage uses owner-only directory/file modes (`0700`/`0600`). Windows uses
+protected, current-user-only full-control ACLs, verified after application, for
+saved attachments, task records, automation/resume state and verifier reports/state.
+Files are written only after their containing storage directory is restricted.
+Saved attachment permissions are reapplied before reusing recorded bytes.
+An ACL failure stops the operation instead of treating POSIX mode bits as proof
+of privacy on Windows.
 If generation, validation, persistence or readback fails, context is not cleared.
 
 The retained handoff identifies the index; the continuing agent can read the
@@ -121,7 +196,8 @@ history or the original journal when needed.
 A successful `/handoff-compact` explicitly enables automation for this session
 only, persisted in private `files/context-prune-records/automation.json` and bound
 to its session ID. Other sessions are disabled by default; tool-output reduction
-does not opt in. There is no separate automatic-handoff disable command.
+and the active `handoff_context` tool do not opt in. There is no separate
+automatic-handoff disable command.
 `/context-cancel` cancels one operation, not the saved opt-in.
 
 At each additional **30 percentage points** of reported context usage, code
@@ -162,6 +238,32 @@ requests blocked by transient unsafe state may be reconsidered at a later idle
 or permission completion. Startup extension approvals can therefore finish
 before continuation without requiring another main-agent turn.
 Tool-output-only reduction still waits for a new user request after reload.
+
+## Active-turn handoff
+
+The model-facing `handoff_context` tool is a separate active-turn path. It must
+be the only tool request in its assistant message and must match the exact
+pending main-session `(session, call, request)` identity. Subagents, sibling
+tool calls and unrelated pending activity are rejected before generation. The
+active tool does not abort or deny unrelated work to create a quiet window. It
+prepares the verified checkpoint and records, checks the journal and
+cancellation state again, and clears directly from its terminal handler. The
+host then continues this task in the same session (the journal may represent
+this as a native `session-memory-rollover` message); it does not restart, resume,
+or require a user-supplied continuation message. The continuation must read the
+verified checkpoint and relevant task records before doing only the already-authorized
+unfinished work. This tool neither opts into periodic records nor changes the
+idle-only slash-command and 80% automation paths.
+
+Cancellation, stop and changed-input events observed before the final
+`clearContext` request prevent clearing. The SDK cannot make that final state
+check atomic with the RPC, so a last-moment new input or cancellation can race
+it. An RPC error can also leave the clear outcome ambiguous; the extension then
+latches context operations, reports the saved checkpoint recovery information
+and tells the agent not to retry. Once clearing is confirmed, later bookkeeping
+or logging errors are reported as warnings while the terminal tool still
+returns success, avoiding a replay prompt. These safeguards do not provide
+exactly-once execution for arbitrary task side effects.
 
 ## Session-scoped verification and continuation
 
@@ -270,6 +372,15 @@ file reference are saved as content-addressed files under the session workspace'
 `files/context-prune-attachments/` directory, with private file permissions.
 Recorded image bytes take precedence over an image attachment's file path, so
 clipboard images are saved before clearing even if their temporary PNG is gone.
+CLI 1.0.122-1's public SDK history can omit native file-attachment asset IDs,
+MIME metadata and private binary-asset events. For unresolved image-file
+references, code streams the available original session `events.jsonl` at a
+pinned file boundary and recovers only matching event IDs, attachment indexes,
+names and normalized paths. A second bounded pass loads only referenced assets.
+This supplements the durable reference list without rewriting retained message
+attachments or the original journal. Windows path separator/case aliases are
+accepted; filenames alone never establish an alias. Missing journal evidence
+remains a recovery gap; invalid or mismatched journal evidence stops preparation.
 These files remain for later reductions/checkpoints and last as long as that
 session workspace; they are not a separate transcript archive.
 
@@ -296,30 +407,37 @@ or spill files that have expired; absent outcomes remain unknown.
 
 ## Failure, cancellation and reload
 
-Queued input, steering, active turns, unresolved tool/permission requests,
-running/orphaned background tasks, idle non-agent tasks and native compaction block
-reduction. Idle subagents waiting for follow-up are allowed and are not cancelled.
+Queued input, steering, unresolved tool/permission requests, running/orphaned
+background tasks, idle non-agent tasks and native compaction block reduction.
+Slash commands also require an idle turn. `handoff_context` is the sole
+active-turn exception and accepts only its own verified main-agent request;
+other pending work still blocks it. Idle subagents waiting for follow-up are
+allowed and are not cancelled.
 If one resumes during preparation, the repeated guards or new journal events
 invalidate the operation. Clearing parent context leaves live idle subagents
 usable, but reloading the CLI can lose their live handles: cold-runtime
 restoration is a host capability, not provided by this extension.
 New journal events invalidate the snapshot. Only usage-accounting flushes, the
-exact code-owned transition request and its correlated successful pre-tool and
-permission hooks without output are exempt. Hook-supplied context, failures,
-unrelated hooks and new conversation/tool events still prevent clearing.
+exact nested code-owned transition request, the exact active handoff request
+and its correlated successful pre-tool and permission hooks without output are
+exempt. Hook-supplied context, failures, unrelated hooks and new conversation/
+tool events still prevent clearing. An ambiguous clear error reports the
+checkpoint and task-record index once; it is not safe to retry.
 Invalid text or checkpoint readback aborts before clearing. `/context-cancel`
 aborts generation/preparation, but cannot interrupt a clear already underway.
 
-Both commands emit transient user-visible messages when starting, generating,
+Both commands and the active terminal tool emit transient user-visible messages when starting, generating,
 verifying the checkpoint and applying the replacement. These messages are not
 persisted into the conversation or treated as snapshot changes.
 
 A checkpoint saved before a later failure remains available and is reported;
-unrelated/native checkpoints are not deleted. An ambiguous clear or post-clear
-failure requires reload rather than an unsafe retry. Checkpoints are custom
-persistence, not native compaction-counter entries.
+unrelated/native checkpoints are not deleted. An ambiguous clear failure latches
+context operations and reports recovery information; do not retry. After a
+confirmed clear, bookkeeping and log failures return success with an explicit
+warning rather than a failed terminal tool. Checkpoints are custom persistence,
+not native compaction-counter entries.
 
-**After each successful reduction**, the installed extension requests native
+**After each successful slash-command reduction**, the installed extension requests native
 `/restart` using `session.rpc.commands.enqueue`, after checkpoint verification,
 application and transition-authorization cleanup. Restart is a TUI-host command,
 not a command available through the runtime's `commands.invoke` catalog. No
@@ -338,6 +456,7 @@ entrypoint, not by default in the reusable runtime).
 For compact mode, an unconsumed verified continuation may run after this manual
 same-session resume; if none arrives, manually continue only already-authorized
 work.
+Active `handoff_context` does not use this restart/reload path.
 
 ## Skill and tests
 

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { retainedMessage, resultText } from "./context.mjs";
+import { securePrivatePath } from "./privacy.mjs";
 
 const object = (properties) => ({
   type: "object", properties, required: Object.keys(properties), additionalProperties: false,
@@ -223,7 +224,7 @@ async function reviewDirectory(workspace) {
   if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
     throw new Error("Verifier report directory must not be a symbolic link");
   }
-  await chmod(directory, 0o700);
+  await securePrivatePath(directory, true);
   return directory;
 }
 
@@ -254,6 +255,7 @@ export async function setSupervision(workspace, sessionId, enabled) {
   const content = JSON.stringify({ version: 1, sessionId, enabled });
   try {
     await writeFile(pending, content, { flag: "wx", mode: 0o600 });
+    await securePrivatePath(pending);
     await rename(pending, path);
     if (await readFile(path, "utf8") !== content) throw new Error("Verifier supervision state readback failed");
   } finally {
@@ -270,6 +272,7 @@ export async function saveReview(workspace, result, eventIds) {
     notice: "Model review of recorded text, not independent execution or proof of correctness.",
   }, null, 2);
   await writeFile(path, content, { flag: "wx", mode: 0o600 });
+  await securePrivatePath(path);
   if (await readFile(path, "utf8") !== content) throw new Error("Verifier report readback failed");
   return path;
 }

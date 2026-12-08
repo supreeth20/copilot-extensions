@@ -1,11 +1,12 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { conversation } from "./context.mjs";
 import { createContextPrune } from "./runtime.mjs";
 import { automationAction, readAutomation, readResume } from "./automation.mjs";
+import { assertPrivatePath } from "./test-support/privacy.mjs";
 
 const summary = ["Goal", "Constraints", "State", "Decisions", "Next", "References"]
   .map((heading) => `## ${heading}\nRetained ${heading.toLowerCase()}.`).join("\n\n");
@@ -30,7 +31,10 @@ function harness(workspace = defaultWorkspace, options = {}) {
   };
   const session = {
     sessionId: "same-session",
-    getEvents: async () => structuredClone(state.events),
+    getEvents: async () => {
+      await state.hooks.events?.();
+      return structuredClone(state.events);
+    },
     send: async () => { throw new Error("Commands must never prompt the main agent"); },
     sendAndWait: async (request) => {
       state.calls.push("feedback");
@@ -87,6 +91,7 @@ function harness(workspace = defaultWorkspace, options = {}) {
       workspaces: {
         getWorkspace: async () => {
           await state.hooks.workspace?.();
+          if (state.failWorkspace) throw new Error("workspace unavailable");
           return { path: workspace, workspace: { cwd: "/fixture" } };
         },
         addSummary: async ({ content }) => {
@@ -187,12 +192,37 @@ function nativeHarness() {
   return h;
 }
 
+function activeHandoff(h, { siblings = [], pending = [], requestId = "request-handoff",
+  toolCallId = "handoff-call", agentId } = {}) {
+  const toolRequests = [
+    { toolCallId, name: "handoff_context", arguments: {} },
+    ...siblings,
+  ];
+  h.state.processing = true;
+  h.state.events.push(event("assistant.turn_start"));
+  h.state.events.push(event("assistant.message", { content: "", toolRequests }, agentId ? { agentId } : {}));
+  const invocation = {
+    sessionId: h.session.sessionId, toolCallId, requestId, toolName: "handoff_context",
+    arguments: {},
+    ...(agentId ? { agentId } : {}),
+  };
+  h.state.events.push(event("external_tool.requested", {
+    sessionId: invocation.sessionId, toolCallId, requestId, toolName: "handoff_context",
+    ...(agentId ? { agentId } : {}),
+  }, agentId ? { agentId } : {}));
+  h.state.pending.items.push({
+    sessionId: invocation.sessionId, toolCallId, requestId, toolName: "handoff_context",
+    ...(agentId ? { agentId } : {}),
+  }, ...pending);
+  return invocation;
+}
+
 test("native rollover checkpoints append verified recovery without replacing existing notes", async () => {
   const h = nativeHarness();
   await h.invoke("compact");
   assert(h.state.nativeContent.startsWith("Existing user recovery notes."));
   assert.match(h.state.nativeContent, /context-prune verified replacement/);
-  assert.match(h.state.nativeContent, /checkpoints\/0.md/);
+  assert(h.state.nativeContent.includes(join("checkpoints", "0.md")));
   assert.match(h.state.nativeContent, /Task-record index:/);
   assert.deepEqual(h.state.nativeRequests.map((request) => request.arguments.operation), ["stat", "append", "read"]);
   assert(h.state.calls.indexOf("native-read") < h.state.calls.indexOf("clear"));
@@ -220,12 +250,470 @@ test("native checkpoint failures and unrelated activity fail before clearing or 
   }
 });
 
-test("only an inert SDK-required adapter exists; no model-controlled apply or history tool", async () => {
+test("the extension registers only its adapter and bounded handoff; no model-controlled apply or history tool", async () => {
   const h = harness();
-  assert.deepEqual(h.extension.tools.map(({ name }) => name), ["context_commit"]);
+  assert.deepEqual(h.extension.tools.map(({ name }) => name), ["context_commit", "handoff_context"]);
   await assert.rejects(h.extension.tools[0].handler({}, { sessionId: "same-session", toolCallId: "model-chosen" }), /Only the command/);
   assert.deepEqual(h.extension.commands.map(({ name }) => name),
     ["context-drop-tools", "handoff-compact", "session-supervise", "context-cancel"]);
+});
+
+test("active handoff clears directly in its terminal handler and continues without restart state", async () => {
+  const h = nativeHarness(undefined, { restartAfterReduction: true });
+  const invocation = activeHandoff(h);
+  const handoffHooks = [
+    event("hook.start", { hookInvocationId: "handoff-pre", hookType: "preToolUse", input: {
+      sessionId: h.session.sessionId, toolCalls: [{ id: invocation.toolCallId, name: "handoff_context", args: {} }],
+    } }),
+    event("hook.end", { hookInvocationId: "handoff-pre", hookType: "preToolUse", success: true }),
+    event("hook.start", { hookInvocationId: "handoff-permission", hookType: "permissionRequest", input: {
+      sessionId: h.session.sessionId, toolName: "handoff_context", toolInput: {},
+    } }),
+    event("hook.end", { hookInvocationId: "handoff-permission", hookType: "permissionRequest", success: true }),
+  ];
+  h.state.events.push(...handoffHooks);
+  const handoff = h.extension.tools.find(({ name }) => name === "handoff_context");
+
+  const result = await handoff.handler({}, invocation);
+
+  assert.match(result, /Context replacement applied/);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+  assert.equal(h.state.calls.filter((call) => call === "execute").length, 0);
+  assert.equal(h.state.calls.filter((call) => call === "restart").length, 0);
+  assert.equal(h.state.calls.filter((call) => call === "checkpoint").length, 1);
+  assert.equal(h.state.calls.filter((call) => call === "generate").length, 1);
+  assert.equal(h.state.calls.filter((call) => call === "feedback").length, 0);
+  assert.doesNotMatch(h.state.checkpoints.get(0), /exit Copilot|copilot --resume|\/restart/);
+  assert.match(h.state.checkpoints.get(0), /same-session continuation/i);
+  assert.match(h.state.checkpoints.get(0), /session_artifacts.*checkpoint\.md/i);
+  assert(!h.state.calls.includes("automation"));
+  h.state.processing = false;
+  h.state.pending.items = [];
+  h.state.events.push(event("assistant.turn_end"));
+  h.state.failGeneration = true;
+  await assert.rejects(h.invoke("compact"), /generation failed/);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("active handoff preserves the latest authorized task as evidence in the retained context", async () => {
+  const h = harness();
+  h.state.events[0].data.content = "Latest authorized task: update the parser and run its focused tests.";
+  const invocation = activeHandoff(h);
+
+  await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+
+  assert.match(h.state.requests[0].prompt,
+    /preserve the latest user-authorized task, its authority and unfinished requirements for the continuing agent/i);
+  assert.match(h.state.requests[0].prompt, /Latest authorized task: update the parser and run its focused tests/);
+});
+
+test("active handoff supplies current-operation evidence and rejects generated repeat instructions", async () => {
+  const h = harness();
+  const invocation = activeHandoff(h);
+
+  await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+
+  assert.match(h.state.requests[0].prompt, /currentOperation/);
+  assert.match(h.state.requests[0].prompt, /handoff-call/);
+  assert.match(h.state.requests[0].prompt, /already being consumed.*do not instruct.*replay this operation/i);
+  assert.match(h.state.requests[0].prompt,
+    /original user-authorized task.*distinct later context boundary.*substantive authorized progress/i);
+
+  const loop = harness();
+  loop.state.output = {
+    summary: summary.replace("Retained next.", "Call handoff_context again for the same task."),
+    documents: [{ title: "Next steps", content: "Invoke handoff_context again before continuing." }],
+  };
+  const loopInvocation = activeHandoff(loop);
+  await assert.rejects(loop.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, loopInvocation), /must not instruct.*handoff_context/i);
+  assert(!loop.state.calls.includes("checkpoint") && !loop.state.calls.includes("clear"));
+});
+
+test("successful handoff cannot be replayed until explicit authorization or substantive progress", async () => {
+  const h = harness();
+  await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, activeHandoff(h));
+
+  h.state.pending.items = [];
+  h.state.processing = false;
+  h.state.events.push(event("assistant.turn_end"));
+  const repeated = activeHandoff(h, { toolCallId: "handoff-call-2", requestId: "request-2" });
+  await assert.rejects(h.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, repeated), /already applied.*new user request/i);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+  assert.equal(h.state.calls.filter((call) => call === "generate").length, 1);
+
+  h.state.pending.items = [];
+  h.state.processing = false;
+  h.state.events.push(event("assistant.turn_end"), event("user.message", {
+    source: "user", content: "A new authorized task begins.",
+  }));
+  const newTask = activeHandoff(h, { toolCallId: "handoff-call-3", requestId: "request-3" });
+  await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, newTask);
+  h.state.pending.items = [];
+  h.state.processing = false;
+  h.state.events.push(event("assistant.turn_end"),
+    event("user.message", { content: "A new ordinary SDK user request." }));
+  const sdkTask = activeHandoff(h, { toolCallId: "handoff-call-4", requestId: "request-4" });
+  await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, sdkTask);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 3);
+});
+
+test("active handoff can recur after authorized continuation makes substantive progress", async () => {
+  const h = harness();
+  const handoff = h.extension.tools.find(({ name }) => name === "handoff_context");
+  await handoff.handler({}, activeHandoff(h));
+
+  h.state.pending.items = [];
+  h.state.processing = false;
+  h.state.events.push(
+    event("assistant.turn_end"),
+    event("user.message", { content: "Continue the authorized parser fix." }),
+    event("assistant.turn_start"),
+    event("tool.execution_start", {
+      toolCallId: "progress-call", toolName: "run_tests", arguments: { command: "node --test" },
+    }),
+    event("tool.execution_complete", {
+      toolCallId: "progress-call", success: true, result: { content: "Focused tests passed." },
+    }),
+    event("assistant.turn_end"),
+  );
+  const second = activeHandoff(h, { toolCallId: "handoff-call-2", requestId: "request-2" });
+  await handoff.handler({}, second);
+
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 2);
+});
+
+test("active handoff does not treat recovery or extension-seeded messages alone as authorization", async () => {
+  for (const source of ["system", "session-memory-rollover",
+    "context-prune:handoff", "context-prune:continuation"]) {
+    const h = harness();
+    const handoff = h.extension.tools.find(({ name }) => name === "handoff_context");
+    await handoff.handler({}, activeHandoff(h));
+    h.state.pending.items = [];
+    h.state.processing = false;
+    h.state.events.push(event("assistant.turn_end"),
+      event("user.message", { content: "Synthetic continuation.", source }),
+      event("tool.execution_start", { toolCallId: "recovery-read", toolName: "view", arguments: {} }),
+      event("tool.execution_complete", { toolCallId: "recovery-read", success: true }));
+    await assert.rejects(handoff.handler({}, activeHandoff(h, {
+      toolCallId: `handoff-${source}`, requestId: `request-${source}`,
+    })), /already applied.*new user request/i);
+    assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+  }
+});
+
+test("active handoff allows a native rollover continuation after substantive authorized progress", async () => {
+  const h = harness();
+  const handoff = h.extension.tools.find(({ name }) => name === "handoff_context");
+  await handoff.handler({}, activeHandoff(h));
+  h.state.pending.items = [];
+  h.state.processing = false;
+  h.state.events.push(
+    event("assistant.turn_end"),
+    event("user.message", { source: "session-memory-rollover", content: "Continue the authorized task." }),
+    event("tool.execution_start", { toolCallId: "progress-call", toolName: "run_tests", arguments: {} }),
+    event("tool.execution_complete", { toolCallId: "progress-call", success: true }),
+  );
+  await handoff.handler({}, activeHandoff(h, { toolCallId: "handoff-next", requestId: "request-next" }));
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 2);
+});
+
+test("active handoff correlates the exact pending request when SDK omits its session ID", async () => {
+  const h = harness();
+  const invocation = activeHandoff(h);
+  delete h.state.pending.items[0].sessionId;
+
+  const result = await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+
+  assert.match(result, /Context replacement applied/);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("active handoff rejects sibling tools, unrelated pending work, subagents and mismatched identity before generation", async () => {
+  const sibling = harness();
+  const siblingInvocation = activeHandoff(sibling, {
+    siblings: [{ toolCallId: "sibling-call", name: "diagnostic", arguments: {} }],
+  });
+  await assert.rejects(sibling.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, siblingInvocation), /only tool in its assistant message/i);
+  assert(!sibling.state.calls.includes("generate") && !sibling.state.calls.includes("clear"));
+
+  const unrelated = harness();
+  const unrelatedInvocation = activeHandoff(unrelated, {
+    pending: [{ sessionId: "same-session", toolCallId: "other-call",
+      requestId: "other-request", toolName: "diagnostic" }],
+  });
+  await assert.rejects(unrelated.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, unrelatedInvocation), /Other tool requests are pending/);
+  assert(!unrelated.state.calls.includes("generate") && !unrelated.state.calls.includes("clear"));
+
+  const child = harness();
+  const childInvocation = activeHandoff(child, { agentId: "subagent-1" });
+  await assert.rejects(child.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, childInvocation), /main-session handoff invocation/i);
+  assert(!child.state.calls.includes("generate") && !child.state.calls.includes("clear"));
+
+  for (const [field, value] of [
+    ["sessionId", "foreign-session"], ["toolCallId", "foreign-call"], ["requestId", "foreign-request"],
+  ]) {
+    const mismatch = harness();
+    const mismatchInvocation = activeHandoff(mismatch);
+    mismatchInvocation[field] = value;
+    await assert.rejects(mismatch.extension.tools.find(({ name }) => name === "handoff_context")
+      .handler({}, mismatchInvocation), /Session scope mismatch|exact main-session handoff invocation|only tool in its assistant message/i);
+    assert(!mismatch.state.calls.includes("generate") && !mismatch.state.calls.includes("clear"));
+  }
+
+  const unexpectedArgs = harness();
+  const argsInvocation = activeHandoff(unexpectedArgs);
+  argsInvocation.arguments = { bypass: true };
+  await assert.rejects(unexpectedArgs.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({ bypass: true }, argsInvocation), /only empty arguments/i);
+  assert(!unexpectedArgs.state.calls.includes("generate") && !unexpectedArgs.state.calls.includes("clear"));
+
+  const idle = harness();
+  const idleInvocation = activeHandoff(idle);
+  idle.state.processing = false;
+  await assert.rejects(idle.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, idleInvocation), /not running inside an active main-agent turn/i);
+  assert(!idle.state.calls.includes("generate") && !idle.state.calls.includes("clear"));
+});
+
+test("active handoff detects new input before clear and latches ambiguous clear failure", async () => {
+  const changed = harness();
+  const changedInvocation = activeHandoff(changed);
+  changed.state.hooks.generate = () => changed.state.events.push(event("user.message", {
+    source: "human", content: "Stop; do not clear.",
+  }));
+  await assert.rejects(changed.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, changedInvocation), /history changed|new work|unexpected .*activity/i);
+  assert(!changed.state.calls.includes("clear"));
+
+  const ambiguous = harness();
+  ambiguous.state.failClear = true;
+  const ambiguousInvocation = activeHandoff(ambiguous);
+  const activeError = await ambiguous.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, ambiguousInvocation).then(() => assert.fail("Expected ambiguous clear failure"), (error) => error);
+  assert.match(activeError.message, /clear outcome is ambiguous.*do not retry.*checkpoint 0/i);
+  assert.equal((activeError.message.match(/do not retry/gi) ?? []).length, 1);
+  assert.match(activeError.message, /task-record index: .*index\.md/i);
+  await assert.rejects(ambiguous.invoke(), /context clear outcome is ambiguous/i);
+  assert.equal(ambiguous.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("slash ambiguous-clear failure has one recovery message with the task-record index", async () => {
+  const h = harness();
+  h.state.failClear = true;
+
+  const error = await h.invoke("compact").then(() => assert.fail("Expected ambiguous clear failure"), (failure) => failure);
+
+  assert.match(error.message, /clear outcome is ambiguous.*do not retry/i);
+  assert.equal((error.message.match(/do not retry/gi) ?? []).length, 1);
+  assert.match(error.message, /task-record index: .*index\.md/i);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("active handoff honors cancellation and stop signals before the final clear", async () => {
+  for (const stop of ["cancel", "abort"]) {
+    const h = harness();
+    const invocation = activeHandoff(h);
+    if (stop === "cancel") {
+      h.state.hooks.generate = () => h.cancel();
+    } else {
+      h.state.hooks.generate = () => h.extension.onEvent(event("abort", { reason: "user_stop" }));
+    }
+
+    await assert.rejects(h.extension.tools.find(({ name }) => name === "handoff_context")
+      .handler({}, invocation), /aborted|cancel|stop event/i);
+    assert(!h.state.calls.includes("clear"), stop);
+  }
+});
+
+test("active handoff catches stop and unexpected events before the first event snapshot", async () => {
+  for (const [label, change] of [
+    ["new input", (h) => event("user.message", { source: "user", content: "Stop the handoff." })],
+    ["unrelated activity", (h) => event("session.error", { message: "unexpected after request" })],
+    ["uncorrelated hook", (h) => event("hook.start", { hookInvocationId: "foreign", hookType: "preToolUse", input: {
+      sessionId: h.session.sessionId, toolCalls: [{ id: "foreign-call", name: "view", args: {} }],
+    } })],
+  ]) {
+    const h = harness();
+    const invocation = activeHandoff(h);
+    let begin;
+    let release;
+    const started = new Promise((resolve) => { begin = resolve; });
+    const waiting = new Promise((resolve) => { release = resolve; });
+    let first = true;
+    h.state.hooks.events = async () => {
+      if (!first) return;
+      first = false;
+      begin();
+      await waiting;
+    };
+    const running = h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+    await started;
+    const unexpected = change(h);
+    h.state.events.push(unexpected);
+    await h.extension.onEvent(unexpected);
+    release();
+    await assert.rejects(running, label === "new input" ? /aborted|new input|stop event/i
+      : label === "uncorrelated hook" ? /history changed|hook/i : /unexpected activity/i);
+    assert(!h.state.calls.includes("clear"), label);
+  }
+});
+
+test("active handoff validates all journal activity after its request, including events before handler entry", async () => {
+  for (const [label, extra] of [
+    ["new input", [event("user.message", { source: "user", content: "Stop this handoff." })]],
+    ["abort", [event("abort", { reason: "user_stop" })]],
+    ["unrelated work", [event("tool.execution_start", { toolCallId: "foreign", toolName: "view" })]],
+    ["wrong hook identity", [event("hook.start", { hookInvocationId: "foreign", hookType: "preToolUse", input: {
+      sessionId: "same-session", toolCalls: [{ id: "foreign", name: "view", args: {} }],
+    } }), event("hook.end", { hookInvocationId: "foreign", hookType: "preToolUse", success: true })]],
+    ["hook output", [
+      event("hook.start", { hookInvocationId: "pre", hookType: "preToolUse", input: {
+        sessionId: "same-session", toolCalls: [{ id: "handoff-call", name: "handoff_context", args: {} }],
+      } }),
+      event("hook.end", { hookInvocationId: "pre", hookType: "preToolUse", success: true, output: "changed" }),
+    ]],
+    ["hook failure", [
+      event("hook.start", { hookInvocationId: "pre", hookType: "preToolUse", input: {
+        sessionId: "same-session", toolCalls: [{ id: "handoff-call", name: "handoff_context", args: {} }],
+      } }),
+      event("hook.end", { hookInvocationId: "pre", hookType: "preToolUse", success: false }),
+    ]],
+    ["incomplete hook", [event("hook.start", { hookInvocationId: "pre", hookType: "preToolUse", input: {
+      sessionId: "same-session", toolCalls: [{ id: "handoff-call", name: "handoff_context", args: {} }],
+    } })]],
+  ]) {
+    const h = harness();
+    const invocation = activeHandoff(h);
+    h.state.events.push(...extra);
+    await assert.rejects(h.extension.tools.find(({ name }) => name === "handoff_context")
+      .handler({}, invocation), /history changed|unexpected .*activity|stop event|hook/i, label);
+    assert(!h.state.calls.includes("clear"), label);
+    if (label !== "incomplete hook") assert(!h.state.calls.includes("generate"), label);
+  }
+});
+
+test("active handoff rejects a matching execution start already present before handler entry", async () => {
+  const h = harness();
+  const invocation = activeHandoff(h);
+  for (let count = 0; count < 2; count++) {
+    h.state.events.push(event("tool.execution_start", {
+      toolCallId: invocation.toolCallId, toolName: "handoff_context", arguments: {},
+    }));
+  }
+  await assert.rejects(h.extension.tools.find(({ name }) => name === "handoff_context")
+    .handler({}, invocation), /history changed|duplicate|start/i);
+  assert(!h.state.calls.includes("generate") && !h.state.calls.includes("clear"));
+});
+
+test("active handoff rejects duplicate and mismatched requests or starts added after the initial snapshot", async () => {
+  for (const [label, create] of [
+    ["request duplicate", (invocation) => event("external_tool.requested", {
+      sessionId: invocation.sessionId, toolCallId: invocation.toolCallId,
+      requestId: invocation.requestId, toolName: invocation.toolName,
+    })],
+    ["request mismatch", (invocation) => event("external_tool.requested", {
+      sessionId: invocation.sessionId, toolCallId: invocation.toolCallId,
+      requestId: "other-request", toolName: invocation.toolName,
+    })],
+    ["start duplicate", (invocation) => event("tool.execution_start", {
+      toolCallId: invocation.toolCallId, toolName: invocation.toolName, arguments: {},
+    })],
+    ["start mismatch", (invocation) => event("tool.execution_start", {
+      toolCallId: invocation.toolCallId, toolName: "other-tool", arguments: {},
+    })],
+  ]) {
+    const h = harness();
+    const invocation = activeHandoff(h);
+    if (label === "start duplicate") h.state.events.push(create(invocation));
+    h.state.hooks.generate = async () => {
+      const injected = create(invocation);
+      h.state.events.push(injected);
+      await h.extension.onEvent(injected);
+    };
+    await assert.rejects(h.extension.tools.find(({ name }) => name === "handoff_context")
+      .handler({}, invocation), /history changed|duplicated|unexpected|journal/i, label);
+    assert(!h.state.calls.includes("clear"), label);
+  }
+});
+
+test("active handoff accepts an exact completed hook pair split across handler entry and snapshot", async () => {
+  const h = harness();
+  const invocation = activeHandoff(h);
+  const hookStart = event("hook.start", { hookInvocationId: "pre", hookType: "preToolUse", input: {
+    sessionId: h.session.sessionId, toolCalls: [{ id: invocation.toolCallId, name: "handoff_context", args: {} }],
+  } });
+  h.state.events.push(hookStart);
+  h.state.hooks.generate = async () => {
+    const hookEnd = event("hook.end", { hookInvocationId: "pre", hookType: "preToolUse", success: true });
+    h.state.events.push(hookEnd);
+    await h.extension.onEvent(hookEnd);
+  };
+
+  await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("active handoff permits only its exact successful pre-tool and permission hooks before snapshot", async () => {
+  const h = harness();
+  const invocation = activeHandoff(h);
+  let begin;
+  let release;
+  const started = new Promise((resolve) => { begin = resolve; });
+  const waiting = new Promise((resolve) => { release = resolve; });
+  let first = true;
+  h.state.hooks.events = async () => {
+    if (!first) return;
+    first = false;
+    begin();
+    await waiting;
+  };
+  const running = h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+  await started;
+  const hooks = [
+    event("hook.start", { hookInvocationId: "pre", hookType: "preToolUse", input: {
+      sessionId: h.session.sessionId, toolCalls: [{ id: invocation.toolCallId, name: "handoff_context", args: {} }],
+    } }),
+    event("hook.end", { hookInvocationId: "pre", hookType: "preToolUse", success: true }),
+    event("hook.start", { hookInvocationId: "permission", hookType: "permissionRequest", input: {
+      sessionId: h.session.sessionId, toolName: "handoff_context", toolInput: {},
+    } }),
+    event("hook.end", { hookInvocationId: "permission", hookType: "permissionRequest", success: true }),
+  ];
+  h.state.events.push(...hooks);
+  for (const hook of hooks) await h.extension.onEvent(hook);
+  release();
+  await running;
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+});
+
+test("active handoff returns success with a warning when post-clear logging fails", async () => {
+  const h = harness();
+  h.state.hooks.clear = () => { h.state.failLog = true; };
+  const invocation = activeHandoff(h);
+  const result = await h.extension.tools.find(({ name }) => name === "handoff_context").handler({}, invocation);
+
+  assert.match(result, /context replacement applied.*warning.*logging failed/i);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+  assert.equal(h.state.calls.filter((call) => call === "restart").length, 0);
+});
+
+test("slash handoff reports post-clear bookkeeping failure without failing the applied command", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-post-clear-bookkeeping-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const h = harness(root);
+  h.state.hooks.clear = () => { h.state.failWorkspace = true; };
+
+  const result = await h.invoke("compact");
+
+  assert.match(result, /Context replacement applied.*Warning: post-clear automation\/recovery bookkeeping failed: workspace unavailable/i);
+  assert.equal(h.state.calls.filter((call) => call === "clear").length, 1);
+  assert.match(h.state.lastLog, /mode=compact/);
 });
 
 for (const mode of ["tools", "compact"]) {
@@ -305,7 +793,44 @@ test("compact alone receives the skill and full active narrative", async () => {
   assert.match(h.state.requests[0].prompt, /# Context compaction/);
   assert.match(h.state.requests[0].prompt, /Private user narrative/);
   assert.equal(h.state.requests[0].responseSchema.required[0], "summary");
+  assert.equal(h.state.requests[0].responseSchema.properties.documents.minItems, 1);
+  assert.equal(h.state.requests[0].responseSchema.properties.documents.maxItems, 8);
   assert.deepEqual(conversation(h.state.events).messages, [{ role: "user", content: summary }]);
+});
+
+test("startup restores an interrupted Windows record pointer before considering continuation", { skip: process.platform !== "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-startup-recovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const first = harness(root);
+  await first.invoke("compact");
+  const index = conversation(first.state.events).taskRecordIndex;
+  const snapshot = await realpath(index);
+  await rename(dirname(index), join(dirname(dirname(index)), ".previous-00000000-0000-4000-8000-000000000001"));
+  const resumed = harness(root);
+  await resumed.extension.onReady();
+  assert.equal(await realpath(index), snapshot);
+  assert(!resumed.state.calls.includes("clear") && !resumed.state.calls.includes("feedback"));
+});
+
+test("SDK-externalized native image metadata recovers journal bytes before clearing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "context-native-journal-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const h = harness(root);
+  const source = { type: "file", path: join(root, "deleted.png"), displayName: "Native image" };
+  h.state.events[0].data.attachments = [source];
+  const native = structuredClone(h.state.events[0]);
+  native.data.attachments[0] = { ...source, assetId: "native-image", mimeType: "image/png" };
+  await writeFile(join(root, "events.jsonl"), [
+    { id: "asset", type: "session.binary_asset", data: { assetId: "native-image", mimeType: "image/png", data: "aW1hZ2U=" } },
+    native,
+  ].map((event) => JSON.stringify(event)).join("\n") + "\n");
+  await h.invoke("tools");
+  const reference = conversation(h.state.events).attachments[0];
+  assert.notEqual(reference.path, source.path);
+  assert.equal(await readFile(reference.path, "utf8"), "image");
+  assert.equal(h.state.events[0].data.attachments[0].assetId, undefined);
+  assert.deepEqual(conversation(h.state.events).messages[0].attachments, [source]);
+  assert(h.state.calls.includes("clear"));
 });
 
 for (const mode of ["tools", "compact"]) {
@@ -375,14 +900,14 @@ test("compact saves indexed task records and carries prior indexes through drop 
   await first.invoke("compact");
   assert.deepEqual(first.state.events.slice(0, original.length), original);
   const firstIndex = conversation(first.state.events).taskRecordIndex;
-  const firstSnapshot = join(dirname(dirname(firstIndex)), await readlink(dirname(firstIndex)), "index.md");
+  const firstSnapshot = await realpath(firstIndex);
   const index = await readFile(firstIndex, "utf8");
   assert.match(index, /Progress and verification/);
   const directory = firstIndex.slice(0, -"index.md".length);
   assert.equal(await readFile(`${directory}handoff.md`, "utf8"), `${summary}\n`);
   assert.match(await readFile(`${directory}topic-01.md`, "utf8"), /test failed/);
-  assert.equal((await stat(directory)).mode & 0o777, 0o700);
-  assert.equal((await stat(`${directory}topic-01.md`)).mode & 0o777, 0o600);
+  await assertPrivatePath(await realpath(directory), true);
+  await assertPrivatePath(`${directory}topic-01.md`);
   assert.match(first.state.checkpoints.get(0), /Task-record index:/);
 
   const drop = harness(root);
@@ -570,7 +1095,35 @@ test("pending continuation rejects intervening system, assistant, tool and subag
   }
 });
 
-test("continuation reserves the operation before reading persisted state", async (t) => {
+for (const mode of ["tools", "compact", "supervise"]) {
+  test(`${mode} command waits for no-op startup or idle resume inspection`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "context-resume-inspection-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const h = harness(root);
+    h.state.reviews = [verifierReview(h, "complete")];
+    let entered;
+    let release;
+    const ready = new Promise((resolve) => { entered = resolve; });
+    const gate = new Promise((resolve) => { release = resolve; });
+    h.state.hooks.workspace = async () => { entered(); await gate; };
+    const inspecting = mode === "compact" ? h.extension.onReady()
+      : h.extension.onEvent(event("session.idle"));
+    await ready;
+    const invoked = (mode === "supervise"
+      ? h.extension.commands.find((item) => item.name === "session-supervise")
+        .handler({ sessionId: h.session.sessionId, args: "on" })
+      : h.invoke(mode)).then(() => undefined, (error) => error);
+    await new Promise(setImmediate);
+    assert(!h.state.calls.includes("generate"));
+    release();
+    await inspecting;
+    assert.ifError(await invoked);
+    assert(h.state.calls.includes("generate"));
+    assert(!h.state.feedback?.length);
+  });
+}
+
+test("continuation inspection waits before rejecting a competing command for pending resume", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "context-auto-resume-race-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const first = harness(root, { restartAfterReduction: true });
@@ -581,12 +1134,17 @@ test("continuation reserves the operation before reading persisted state", async
   let release;
   const ready = new Promise((resolve) => { entered = resolve; });
   const gate = new Promise((resolve) => { release = resolve; });
+  let releaseFeedback;
+  const feedbackGate = new Promise((resolve) => { releaseFeedback = resolve; });
+  next.state.hooks.feedback = () => feedbackGate;
   next.state.hooks.workspace = async () => { entered(); await gate; };
   const resuming = next.extension.onReady();
   await ready;
-  await assert.rejects(next.invoke("compact"), /already active/);
+  const rejected = assert.rejects(next.invoke("compact"), /already active/);
   await next.extension.onReady();
   release();
+  await rejected;
+  releaseFeedback();
   await resuming;
   assert.equal(next.state.feedback.length, 1);
   assert(!next.state.calls.includes("clear"));
@@ -1098,20 +1656,27 @@ test("save, readback and generation failures never clear", async () => {
   for (const field of ["failSave", "corrupt", "failGeneration"]) {
     const h = harness();
     h.state[field] = true;
-    await assert.rejects(h.invoke(), /Context was not cleared/);
+    await assert.rejects(h.invoke(), field === "corrupt"
+      ? /Saved checkpoint does not match replacement \(expected \d+ chars\/\d+ bytes; read-back 7 chars\/7 bytes; first difference at char 0\)/
+      : /Context was not cleared/);
     assert(!h.state.calls.includes("clear"));
   }
 });
 
-test("ambiguous clear failure and post-clear logging failure both require reload", async () => {
-  for (const failure of ["clear", "log"]) {
-    const h = harness();
-    if (failure === "clear") h.state.failClear = true;
-    else h.state.hooks.clear = async () => { h.state.failLog = true; };
-    await assert.rejects(h.invoke(), /clearing was attempted.*do not retry/);
-    await assert.rejects(h.invoke(), /Reload this session first/);
-    assert.equal(h.state.checkpoints.size, 1);
-  }
+test("ambiguous clear is latched while post-clear logging failure returns a warning", async () => {
+  const ambiguous = harness();
+  ambiguous.state.failClear = true;
+  await assert.rejects(ambiguous.invoke(), /Context (?:clear outcome is ambiguous|clearing was attempted).*do not retry/);
+  await assert.rejects(ambiguous.invoke(), /Context clear outcome is ambiguous/);
+  assert.equal(ambiguous.state.checkpoints.size, 1);
+  assert.equal(ambiguous.state.calls.filter((call) => call === "clear").length, 1);
+
+  const logging = harness();
+  logging.state.hooks.clear = async () => { logging.state.failLog = true; };
+  const result = await logging.invoke();
+  assert.match(result, /Context replacement applied.*Warning: post-clear logging failed/);
+  assert.equal(logging.state.checkpoints.size, 1);
+  assert.equal(logging.state.calls.filter((call) => call === "clear").length, 1);
 });
 
 test("logging failure preserves the original command error", async () => {

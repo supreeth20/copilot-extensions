@@ -1,5 +1,5 @@
-import { joinSession } from "@github/copilot-sdk/extension";
-import { CopilotClient, RuntimeConnection } from "@github/copilot-sdk";
+import { joinSession } from "@microsoft/copilot-sdk/extension";
+import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
 import { createContextPrune } from "./runtime.mjs";
 import { createSdkGenerator, findCliPath } from "./generation.mjs";
 

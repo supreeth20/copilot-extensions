@@ -1,5 +1,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import { samePath, withinDirectory } from "./paths.mjs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -288,7 +290,7 @@ test(ORACLES.checkpoint, async () => {
 
 test(ORACLES.auth, async () => {
   const h = harness();
-  assert.deepEqual(h.extension.tools.map(({ name }) => name), ["context_commit"]);
+  assert.deepEqual(h.extension.tools.map(({ name }) => name), ["context_commit", "handoff_context"]);
   await assert.rejects(h.extension.tools[0].handler({}, { sessionId: "synthetic-session", toolCallId: "model-chosen" }), /Only the command/);
   await assert.rejects(h.prepare("tools", "other-session"), /scope mismatch/);
   assert.equal(h.state.clears, 0);
@@ -361,9 +363,9 @@ test(ORACLES.mismatch, async () => {
 test(ORACLES.uncertain, async () => {
   const h = harness();
   h.state.hooks.clear = async () => { throw new Error("Synthetic transport disconnection"); };
-  await assert.rejects(h.prepare(), /clearing was attempted.*do not retry/);
+  await assert.rejects(h.prepare(), /Context (?:clear outcome is ambiguous|clearing was attempted).*do not retry/);
   h.state.processing = false;
-  await assert.rejects(h.prepare(), /Reload this session first/);
+  await assert.rejects(h.prepare(), /Context clear outcome is ambiguous/);
   assert.equal(h.state.checkpoints.size, 1);
 });
 
@@ -374,8 +376,23 @@ test(ORACLES.attachments, async () => {
     const h = harness(events);
     await h.prepare(mode);
     assert.equal(h.state.requests.length, 1);
-    assert.equal(conversation(h.state.events).attachments[0].path, "/synthetic/synthetic.pdf");
+    assert.equal(conversation(h.state.events).attachments[0].path, resolve("/synthetic/synthetic.pdf"));
     assert.match([...h.state.checkpoints.values()][0], /reread each referenced path/);
+  }
+});
+
+test("live attachment containment accepts native paths and rejects sibling prefixes and traversal", () => {
+  const root = resolve("synthetic-run");
+  assert.equal(withinDirectory(root, resolve(root, "workspace", "Document.txt")), true);
+  assert.equal(withinDirectory(root, resolve(`${root}-other`, "Document.txt")), false);
+  assert.equal(withinDirectory(root, resolve(root, "..", "Document.txt")), false);
+  assert.equal(withinDirectory(root, root), false);
+  assert.equal(samePath(resolve(root, "Document.txt"), resolve(root, "other.txt")), false);
+  assert.equal(samePath(resolve(root, "Document.txt"), undefined), false);
+  if (process.platform === "win32") {
+    assert.equal(withinDirectory(root, resolve(root, "workspace", "Document.txt").replaceAll("\\", "/")), true);
+    assert.equal(withinDirectory(root, "Z:\\other\\Document.txt"), false);
+    assert.equal(samePath(resolve(root, "Document.txt"), resolve(root, "Document.txt").replaceAll("\\", "/").toUpperCase()), true);
   }
 });
 

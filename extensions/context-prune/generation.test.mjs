@@ -30,7 +30,7 @@ function fixture() {
   };
   const generate = createSdkGenerator((options) => { state.options = options; return client; });
   const controller = new AbortController();
-  const run = () => generate({ prompt: "Synthetic evidence", responseSchema: { type: "object" }, model: "chosen-model",
+  const run = (model = "chosen-model") => generate({ prompt: "Synthetic evidence", responseSchema: { type: "object" }, model,
     providerId: "copilot", contextTier: "long_context", reasoningEffort: "high", signal: controller.signal });
   return { state, client, worker, controller, run };
 }
@@ -50,10 +50,28 @@ test("SDK worker has no tools, extensions, discovery, session store, skills or p
   assert.deepEqual(await f.state.config.onPermissionRequest({ kind: "shell" }), { kind: "reject" });
   assert.equal(f.state.config.infiniteSessions.enabled, false);
   assert.equal(f.state.config.systemMessage.mode, "replace");
+  assert.match(f.state.config.systemMessage.content,
+    /preserve the current user's task scope, authority, constraints and pending work for the continuing agent/i);
   assert.match(f.state.request.prompt, /including string versus array types/);
   assert.deepEqual(f.state.request.responseSchema, { type: "object" });
   assert.deepEqual(f.state.calls, ["create", "send", "delete", "stop"]);
   await assert.rejects(access(dirname(f.state.options.baseDirectory)));
+});
+
+test("auto omits unsupported reasoning effort even when pinning a legacy provider", async () => {
+  for (const legacy of [false, true]) {
+    const f = fixture();
+    f.state.selected = { modelId: "auto", contextTier: "long_context", reasoningEffort: "medium",
+      ...(legacy ? {} : { providerId: "copilot" }) };
+    f.worker.rpc.model.list = async () => {};
+    f.worker.rpc.model.switchTo = async (request) => {
+      assert.equal(Object.hasOwn(request, "reasoningEffort"), false);
+      f.state.selected = { ...request, reasoningEffort: "low" };
+    };
+    assert.deepEqual(await f.run("auto"), { summary: "generated" });
+    assert.equal(Object.hasOwn(f.state.config, "reasoningEffort"), false);
+    await assert.rejects(access(dirname(f.state.options.baseDirectory)));
+  }
 });
 
 for (const bad of [

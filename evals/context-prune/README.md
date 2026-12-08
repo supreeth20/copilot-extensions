@@ -22,6 +22,28 @@ Automatic-handoff tests cover session opt-in, 30-percentage-point record updates
 the idle-only 80% compaction trigger, post-compaction hysteresis, same-session
 continuation provenance, early operation reservation, stale system/assistant/tool
 activity, and consume-before-send at-most-once behavior.
+Windows regressions check native attachment containment, protected current-user
+ACLs (not emulated POSIX mode bits), repeated junction publication, Auto routing
+without a fixed reasoning effort, and checkpoint-safe transcript serialization.
+The live harness's path boundary uses native path-relative containment rather
+than a slash-dependent string prefix. Deterministic passes do not establish live
+SDK/native restart, threshold, attachment-read or supervision acceptance on Windows.
+Follow-up regressions cover SDK-externalized native image references recovered
+from the original journal, separator/case aliases with strict event/index identity,
+publication/rollback/cleanup failure injection, startup recovery and rejection
+of ambiguous or foreign recovery pointers. Native-image live oracles use the
+same journal-backed evidence rather than assuming public SDK events expose
+internal asset IDs; the original external message event is still compared unchanged.
+On Windows/CLI 1.0.122-1, the affected attachment/record suites pass 26 tests,
+and targeted runtime/path/journal checks pass 13 tests (one overlapping case).
+A fresh `--attachments` run with GPT-6 Luna passes all 72 checks, including three
+deleted-image rereads, two compactions, cold resumes and deletion of all three
+owned workers and the owned parent. Earlier reproductions failed the native-image
+oracle because SDK projections hid journal asset metadata. A preceding corrected
+run passed 71/72, reporting one failed native-paste reread after compaction; that
+intermittent failure did not recur in the final run and its precise cause was not
+established. No verifier scenario or installed-extension/native-UX acceptance is
+claimed by this attachment-only follow-up.
 
 Journal-search assertions use `extensions/context-prune/test-support/history.mjs`;
 that helper is not imported by production. Native history remains the user-facing
@@ -57,6 +79,24 @@ failure before worker creation and exercise an actual Grok reviewer. This does
 not claim to reproduce a real provider outage; typed-outage classification,
 policy/authentication rejection, session opt-in, reload and disablement are also
 covered by deterministic tests.
+
+Run `node evals/context-prune/active-handoff-live.mjs` for the bounded
+active-turn integration check. It loads the production `extensions/context-prune/extension.mjs`
+as an explicit SDK extension in an isolated CLI runtime and uses `gpt-6-luna`
+for both the main session and the extension's real compaction worker. A random
+synthetic pending action is guarded by the model's successful native
+`session_artifacts.read` of `checkpoint.md`, then successful built-in `view`
+reads of the exact workspace checkpoint and every saved task-record file.
+No custom recovery reader is injected. The check requires two model-owned
+handoffs separated by successful substantive task work, two clears, native
+checkpoint-pointer and file reads after each clear, no restart/resume/follow-up,
+and exactly one action per phase; it does not use a custom clear-only replacement
+tool. The extension, parent SDK session,
+workers and isolated home/workspace are stopped or removed. A compact
+`report.json` under `evals/context-prune/.runs/active-handoff-*` retains the
+complete synthetic checkpoint and task-record snapshots. This verifies the
+SDK/CLI continuation path, not native TUI rendering or atomicity of the final
+clear RPC.
 
 Use `--attachments` for file-reference recovery, deleted image source recovery
 from recorded bytes, native oversized-paste markers and permitted rereading of
@@ -196,6 +236,23 @@ Disarming against stale high usage is additionally covered deterministically.
 These observations establish the controlled native UX, not default-host behavior
 when native background compaction competes at 80%. Earlier 85/26 real-model
 evaluation counts are prior runs, not reruns of the final wording/prompt fixes.
+
+The bounded two-phase active-handoff check passed with the phase-specific action
+descriptions: `node evals/context-prune/active-handoff-live.mjs`. The retained
+`evals/context-prune/.runs/active-handoff-52cc9c36-6e86-4e79-8d52-466285acd305/report.json`
+records both model-owned handoffs, successful native pointer and file reads
+after both clears, each phase action exactly once, no restart/resume/follow-up,
+and `cleanupErrors: []`. An earlier run repeated the completed phase-one action;
+the distinct phase descriptions address that observed ambiguity. This is one
+controlled GPT-6 Luna run, not a general model-faithfulness guarantee.
+
+The targeted active-handoff regression command passed 20/20 tests. The full
+offline command completed with 233/238 passing; its five failures are in the
+Windows records suite. All five unchanged failing selectors passed when
+`TEMP` and `TMP` were redirected to the project-local
+`.runs\validation-temp`: the default `%TEMP%`/`%TMP%` paths produce 8.3 versus
+long-path mismatches and put fixture indexes outside the session workspace.
+See `context-integration-report.md` for exact logs and commands.
 
 Cleanup exited the owned native process, deleted the persisted fixture through
 the SDK, verified an empty isolated session inventory and an absent session

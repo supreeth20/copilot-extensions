@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  assertUnchanged, conversation, OPERATION_PREFIX, OPERATION_SOURCE_PREFIX,
+  assertUnchanged, conversation, OPERATION_PREFIX, OPERATION_SOURCE_PREFIX, OWN_TOOLS, TRANSCRIPT_END, TRANSCRIPT_START,
   replacement, replaceObservations, resultText, validateSummary,
 } from "./context.mjs";
 import { searchHistory } from "./test-support/history.mjs";
@@ -45,6 +45,25 @@ test("finding replacement depends on call IDs, not large tool arguments", () => 
   const finding = replaceObservations(active, observations).find((message) => message.role === "finding");
   assert.deepEqual(finding, { role: "finding", name: "test", callId: "call-1", success: false, content: observations[0].finding });
   assert(!JSON.stringify(finding).includes("noise"));
+});
+
+test("active handoff requests and completions without start events remain identified as extension tools", () => {
+  const events = [
+    user("Preserve current task."),
+    event("external_tool.requested", {
+      sessionId: "session", toolCallId: "handoff-call", requestId: "handoff-request",
+      toolName: "handoff_context", arguments: {},
+    }),
+    event("tool.execution_complete", {
+      toolCallId: "handoff-call", success: true, result: { content: "Applied." },
+    }),
+  ];
+
+  const active = conversation(events);
+
+  assert(OWN_TOOLS.has("handoff_context"));
+  assert.deepEqual(active.pending, []);
+  assert.deepEqual(active.messages.map(({ role }) => role), ["user"]);
 });
 
 test("snapshot permits exactly one correlated command-owned request and no other mutation", () => {
@@ -95,6 +114,57 @@ test("snapshot accepts correlated commit hooks and accounting flushes but reject
     assert.throws(() => assertUnchanged([...events, ...copy, request], operation), /history changed/);
   }
   assert.throws(() => assertUnchanged([...events, ...hooks, request, user("new work")], operation), /history changed/);
+});
+
+test("snapshot accepts only hooks correlated with the active handoff call", () => {
+  const events = fixture();
+  const handoff = {
+    sessionId: "session", toolCallId: "handoff-call", requestId: "handoff-request", toolName: "handoff_context",
+  };
+  const operation = { eventIds: events.map(({ id }) => id), handoff };
+  const start = event("tool.execution_start", {
+    toolCallId: "handoff-call", toolName: "handoff_context", arguments: {},
+  });
+  assert.doesNotThrow(() => assertUnchanged([...events, start], operation));
+  assert.throws(() => assertUnchanged([...events, start, { ...start, id: "duplicate-start" }], operation), /history changed/);
+  const hooks = [
+    event("hook.start", { hookInvocationId: "pre", hookType: "preToolUse", input: {
+      sessionId: "session", toolCalls: [{ id: "handoff-call", name: "handoff_context", args: {} }],
+    } }),
+    event("hook.end", { hookInvocationId: "pre", hookType: "preToolUse", success: true }),
+    event("hook.start", { hookInvocationId: "permission", hookType: "permissionRequest", input: {
+      sessionId: "session", toolName: "handoff_context", toolInput: {},
+    } }),
+    event("hook.end", { hookInvocationId: "permission", hookType: "permissionRequest", success: true }),
+  ];
+
+  assert.doesNotThrow(() => assertUnchanged([...events, ...hooks], operation));
+  assert.throws(() => assertUnchanged([...events, ...hooks, {
+    ...hooks[0], id: "foreign-hook", data: { ...hooks[0].data,
+      input: { sessionId: "session", toolCalls: [{ id: "other", name: "handoff_context", args: {} }] } },
+  }], operation), /history changed/);
+  assert.throws(() => assertUnchanged([...events, ...hooks, {
+    ...hooks[1], id: "duplicate-hook-end", data: { ...hooks[1].data, hookInvocationId: "foreign" },
+  }], operation), /history changed/);
+  assert.throws(() => assertUnchanged([...events, ...hooks, {
+    ...hooks[0], id: "hook-output", data: { ...hooks[0].data, hookType: "postToolUse",
+      input: { sessionId: "session", toolCallId: "handoff-call", toolName: "handoff_context", toolArgs: {} } },
+  }], operation), /history changed/);
+});
+
+test("active continuation footer distinguishes applied context from native checkpoint and names recovery paths", () => {
+  const index = "C:\\workspace\\files\\context-prune-records\\index.md";
+  const prompt = replacement("compact", summary, "session", [], index, false, true);
+
+  assert.match(prompt, /in-context replacement is already applied/i);
+  assert.match(prompt, /session_artifacts.*read.*checkpoint\.md/i);
+  assert.match(prompt, /session_artifacts read.*must still be completed/i);
+  assert.match(prompt, /session_artifacts checkpoint is a separate native recovery artifact/i);
+  assert(prompt.includes(index));
+  assert.match(prompt, /verified checkpoint file at the native checkpoint pointer/i);
+  assert.match(prompt, /do not immediately.*handoff_context|do not repeat.*handoff_context/i);
+  assert.match(prompt, /further handoffs?.*substantive.*progress|substantive.*progress.*handoffs?/i);
+  assert.doesNotMatch(prompt, /copilot --resume|\/restart/i);
 });
 
 for (const [label, values] of [
@@ -379,6 +449,32 @@ test("native compaction keeps concurrent messages and cannot reuse starts across
   events.push(event("session.context_cleared", { initialMessage: "Retained" }), user("new information"),
     event("session.compaction_complete", { success: true, summaryContent: "New native summary" }));
   assert.deepEqual(conversation(events).messages, [{ role: "user", content: "New native summary" }]);
+});
+
+test("native checkpoint title metadata is excluded from retained conversation", () => {
+  const active = conversation([event("session.compaction_complete", {
+    success: true, summaryContent: "Native summary.\n<checkpoint_title>Prior summary</checkpoint_title>",
+  })]);
+  assert.deepEqual(active.messages, [{ role: "user", content: "Native summary.\n" }]);
+  const retained = replacement("tools", active.messages, "same-session");
+  assert(!retained.includes("<checkpoint_title>"));
+  assert.deepEqual(conversation([event("session.context_cleared", { initialMessage: retained })]).messages, active.messages);
+});
+
+test("transcript serialization protects native metadata and delimiters without losing records or attachments", () => {
+  const messages = [
+    { role: "user", content: "Opening <checkpoint_title> marker and a literal </context-prune-v1> delimiter." },
+    { role: "assistant", content: "Closing </checkpoint_title> marker after the intervening message." },
+  ];
+  const attachments = [{ path: "literal<checkpoint_title>path", text: "</checkpoint_title>" }];
+  const index = process.platform === "win32" ? "C:\\session\\index.md" : "/session/index.md";
+  const retained = replacement("tools", messages, "same-session", attachments, index, true);
+  assert(!retained.includes("<checkpoint_title>"));
+  assert(!retained.slice(TRANSCRIPT_START.length, retained.lastIndexOf(TRANSCRIPT_END)).includes("</context-prune-v1>"));
+  const replay = conversation([event("session.context_cleared", { initialMessage: retained })]);
+  assert.deepEqual(replay.messages, messages);
+  assert.deepEqual(replay.attachments, attachments);
+  assert.equal(replay.taskRecordIndex, index);
 });
 
 test("failed and unapplied native compactions cannot remove current evidence", () => {

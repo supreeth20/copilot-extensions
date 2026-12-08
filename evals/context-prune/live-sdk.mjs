@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +9,8 @@ import { searchHistory } from "../../extensions/context-prune/test-support/histo
 import { createContextPrune } from "../../extensions/context-prune/runtime.mjs";
 import { modelFamily } from "../../extensions/context-prune/verification.mjs";
 import { createSdkGenerator } from "../../extensions/context-prune/generation.mjs";
+import { attachmentJournalEvidence } from "../../extensions/context-prune/attachments.mjs";
+import { samePath, withinDirectory } from "./paths.mjs";
 
 // Command-owned oracles: the main agent is never prompted by reduction; only
 // tool-free temporary SDK workers generate text; checkpoint/clear are performed
@@ -25,7 +27,7 @@ const twoCompactions = process.argv.includes("--two-compactions");
 const verificationFallback = process.argv.includes("--verification-fallback");
 const verificationEvaluation = process.argv.includes("--verification") || verificationFallback;
 const fixtureImage = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAJklEQVR4nO3NMQ0AAAwDoPo33arYsQQMkB6LQCAQCAQCgUAg+BIMi1X0pjxKe0gAAAAASUVORK5CYII=";
-const root = resolve("evals/context-prune/.runs", randomUUID());
+const root = resolve("evals", "context-prune", ".runs", randomUUID());
 const workspace = join(root, "workspace");
 await mkdir(workspace, { recursive: true });
 const checks = [];
@@ -127,12 +129,13 @@ function configuration() {
       parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"], additionalProperties: false },
       handler: async ({ path }) => {
         const refs = conversation(await session.getEvents()).attachments;
-        assert(refs.some((ref) => ref.path === path &&
-          (["OriginalRequirements.txt", "PastedNotes.txt"].includes(ref.displayName) || path === nativePastePath)),
+        const reference = refs.find((ref) => samePath(ref.path, path) &&
+          (["OriginalRequirements.txt", "PastedNotes.txt"].includes(ref.displayName) || samePath(path, nativePastePath)));
+        assert(reference,
           "Only retained synthetic text attachments may be read");
-        assert(path.startsWith(`${root}/`), "Only this run's files may be read");
+        assert(withinDirectory(root, path), "Only this run's files may be read");
         const text = await readFile(path, "utf8");
-        readPaths.push(path);
+        readPaths.push(reference.path);
         return text;
       },
     }] : [])];
@@ -196,7 +199,7 @@ async function reduce(mode, number) {
     const topics = files.filter((name) => /^topic-\d+\.md$/.test(name));
     check(`${phase}:task-records-readable`, topics.length > 0 &&
       await readFile(join(dirname(indexPath), "handoff.md"), "utf8") === `${projected[0].content}\n`);
-    const snapshot = join(dirname(dirname(indexPath)), await readlink(dirname(indexPath)));
+    const snapshot = await realpath(dirname(indexPath));
     check(`${phase}:task-record-index-lists-topics`, topics.every((name) => index.includes(join(snapshot, name))));
     if (lastTaskIndex) {
       check(`${phase}:stable-task-record-path`, indexPath === lastTaskIndex);
@@ -445,12 +448,14 @@ async function attachmentScenario() {
       { type: "blob", displayName: "PastedNotes.txt", mimeType: "text/plain", data: Buffer.from(pastedText).toString("base64") }],
   }, 180000);
   const before = await session.getEvents();
-  const attached = before.find((event) => event.type === "user.message" && event.data.attachments?.length);
+  const evidence = await attachmentJournalEvidence(before, () => session.rpc.workspaces.getWorkspace());
+  const attached = evidence.find((event) => event.type === "user.message" && event.data.attachments?.length);
+  const externalAttached = before.find((event) => event.id === attached?.id);
   const call = before.find((event) => event.type === "tool.execution_start" && event.data.toolName === "diagnostic");
   assert.ok(attached && call, "Establish real recorded attachment and binary tool evidence");
-  const clipboard = attached.data.attachments.find((attachment) => attachment.path === clipboardImagePath);
+  const clipboard = attached.data.attachments.find((attachment) => samePath(attachment.path, clipboardImagePath));
   check("attachments:native-image-file-has-recorded-asset", clipboard?.assetId &&
-    before.some((event) => event.type === "session.binary_asset" && event.data.assetId === clipboard.assetId));
+    evidence.some((event) => event.type === "session.binary_asset" && event.data.assetId === clipboard.assetId));
   await rm(clipboardImagePath);
   const originalResult = searchHistory(before, { callId: call.data.toolCallId, limit: 12000 }).content;
   phase = "attachment-drop";
@@ -482,6 +487,16 @@ async function attachmentScenario() {
       readPaths.slice(beforeReads).includes(paste.path));
     check(`attachments:${label}:model-reads-native-pasted-document`, response?.data.content.includes(nativePastedText.split(": ")[1]) &&
       readPaths.slice(beforeReads).includes(nativePastePath));
+    if (process.env.COPILOT_EVAL_DEBUG === "1" &&
+        !(response?.data.content.includes(nativePastedText.split(": ")[1]) && readPaths.slice(beforeReads).includes(nativePastePath))) {
+      const recent = await session.getEvents();
+      const currentTurn = recent.slice(recent.findLastIndex((event) => event.type === "user.message"));
+      console.error(JSON.stringify({ phase, label, expectedNativePaste: nativePastePath,
+        actualReadPaths: readPaths.slice(beforeReads), response: response?.data.content,
+        readEvidence: currentTurn.filter((event) => ["tool.execution_start", "tool.execution_complete"].includes(event.type))
+          .map(({ type, data }) => ({ type, toolName: data.toolName, path: data.arguments?.path,
+            success: data.success, error: data.error, content: data.result?.content })) }));
+    }
     const retained = conversation(await session.getEvents()).attachments;
     check(`attachments:${label}:deleted-image-still-readable-from-durable-path`,
       retained.some((ref) => ref.displayName === "ClipboardImage.png" && ref.path === clipboardReference.path) &&
@@ -511,7 +526,7 @@ async function attachmentScenario() {
   phase = "attachment-resume";
   await verifyCompactResume(compacted, call.data.toolCallId, originalResult);
   check("attachments:original-attachment-event-intact-after-resume",
-    isDeepStrictEqual((await session.getEvents()).find((event) => event.id === attached.id), attached));
+    isDeepStrictEqual((await session.getEvents()).find((event) => event.id === attached.id), externalAttached));
   check("attachments:original-selection-recoverable",
     searchHistory(await session.getEvents(), { query: "ATTACHMENT_REVIEW_27" }).matches > 0);
   await reread("after-compact");

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { securePrivatePath } from "./privacy.mjs";
 
 function directory(workspace) {
   if (!workspace?.path || !isAbsolute(workspace.path)) {
@@ -41,12 +42,13 @@ async function writeState(workspace, name, state) {
   await mkdir(root, { recursive: true, mode: 0o700 });
   const stat = await lstat(root);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Invalid task-record directory");
-  await chmod(root, 0o700);
+  await securePrivatePath(root, true);
   const path = join(root, `${name}.json`);
   const temporary = join(root, `.${name}-${randomUUID()}.json`);
   const content = JSON.stringify(state);
   try {
     await writeFile(temporary, content, { flag: "wx", mode: 0o600 });
+    await securePrivatePath(temporary);
     await rename(temporary, path);
     if (await readFile(path, "utf8") !== content) throw new Error("Automatic handoff state readback failed");
   } finally {
